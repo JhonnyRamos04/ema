@@ -140,7 +140,7 @@ pub fn draw_main_menu(f: &mut Frame, area: Rect, app: &App) {
             lines.push(Line::raw(""));
             lines.push(Line::raw("  + Checklist automático: .NET 3.5, Oracle 10g, Centura 1.5/2.1, SMB 1.0."));
             lines.push(Line::raw("  + Auto-configura NLS_LANG (WOW6432Node), OCI32, SMB 1.0 y regional."));
-            lines.push(Line::raw("  + Despliega tnsnames.ora, SQL.INI y fuentes ADMON desde carpeta/USB."));
+            lines.push(Line::raw("  + Verifica conectividad al servidor y analiza fallas con EMA IA."));
         }
     }
 

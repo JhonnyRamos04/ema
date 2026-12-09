@@ -229,20 +229,13 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
             Screen::PrinterMode => vec![(nav, "elegir"), ("Enter", "seguir"), (scroll, "guía"), ("Esc", "menú")],
             Screen::PrinterForm => vec![("Tab", "campo"), (space, "modo"), ("Enter", "revisar"), ("Esc", "volver")],
             Screen::PrinterConfirm => vec![("Enter", "APLICAR"), (nav, "scroll"), ("Esc", "editar")],
-            Screen::Corposalud => {
-                if app.corpo_editing_pkg {
-                    vec![("Enter", "desplegar"), ("Esc", "cancelar")]
-                } else {
-                    vec![
-                        (nav, "ítem"),
-                        ("A", "auto-fix"),
-                        ("P", "paquete"),
-                        ("G", "IA"),
-                        ("R", "scan"),
-                        ("Esc", "menú"),
-                    ]
-                }
-            }
+            Screen::Corposalud => vec![
+                (nav, "ítem"),
+                ("A", "auto-fix"),
+                ("G", "IA"),
+                ("R", "scan"),
+                ("Esc", "menú"),
+            ],
         };
         let sep = if compact { " " } else { "  " };
         let mut spans = vec![Span::raw(" ")];

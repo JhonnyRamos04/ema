@@ -41,31 +41,6 @@ pub fn draw_corposalud(f: &mut Frame, area: Rect, app: &App) {
         return;
     }
 
-    if app.corpo_editing_pkg {
-        let shown = if app.corpo_pkg_input.is_empty() {
-            Span::styled(r"Ej: D:\CORPOSALUD  o  E:\Paquete_Corposalud", Style::default().fg(MUTED))
-        } else {
-            Span::styled(format!("{}_", app.corpo_pkg_input), Style::default().fg(WARN).bold())
-        };
-        let lines = vec![
-            Line::raw("Indica la carpeta o USB del paquete CORPOSALUD (debe contener SQL Y TNSNAME y/o ADMON):"),
-            Line::raw(""),
-            Line::from(vec![Span::raw(" Ruta: "), shown]),
-            Line::raw(""),
-            Line::from(Span::styled(
-                "EMA hará backup (.bak) antes de copiar tnsnames.ora y SQL.INI, e instalará las fuentes .ttf/.otf de ADMON.",
-                Style::default().fg(MUTED),
-            )),
-        ];
-        f.render_widget(
-            Paragraph::new(lines)
-                .wrap(Wrap { trim: false })
-                .block(titled("Desplegar paquete CORPOSALUD (Enter para aplicar, Esc cancelar)")),
-            area,
-        );
-        return;
-    }
-
     let Some(rep) = &app.corpo_report else {
         f.render_widget(
             Paragraph::new("Presiona R para ejecutar el checklist CORPOSALUD.")
@@ -129,10 +104,8 @@ pub fn draw_corposalud(f: &mut Frame, area: Rect, app: &App) {
             Span::styled(
                 if current.auto_fixable {
                     "Sí (tecla A: Auto-configurar Windows)"
-                } else if current.needs_package {
-                    "Con paquete/USB (tecla P)"
                 } else {
-                    "Verificación / instalación manual"
+                    "Solo verificación (instalación/copia manual)"
                 },
                 Style::default().fg(if current.auto_fixable { OK } else { WARN }),
             ),

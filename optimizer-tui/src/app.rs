@@ -250,8 +250,6 @@ pub struct App {
     pub corpo_loading: bool,
     pub corpo_report: Option<CorpoReport>,
     pub corpo_cursor: usize,
-    pub corpo_editing_pkg: bool,
-    pub corpo_pkg_input: String,
     pub corpo_last_actions: Vec<CorpoActionResult>,
     pub detail_scroll: u16,
     pub should_quit: bool,
@@ -304,8 +302,6 @@ impl App {
             corpo_loading: false,
             corpo_report: None,
             corpo_cursor: 0,
-            corpo_editing_pkg: false,
-            corpo_pkg_input: String::new(),
             corpo_last_actions: Vec::new(),
             detail_scroll: 0,
             should_quit: false,
@@ -362,8 +358,7 @@ impl App {
         // Global detail-pane scroll keys (ignored while typing free text).
         let typing = self.ai_editing_key
             || (self.screen == Screen::AiAssistant && self.ai_stage == AiStage::TypeCustom)
-            || self.screen == Screen::PrinterForm
-            || self.corpo_editing_pkg;
+            || self.screen == Screen::PrinterForm;
         if !typing {
             match key.code {
                 KeyCode::PageUp => {
@@ -455,7 +450,6 @@ impl App {
                     self.screen = Screen::History;
                 }
                 _ => {
-                    self.corpo_editing_pkg = false;
                     self.screen = Screen::Corposalud;
                     self.start_corposalud_scan();
                 }
@@ -1022,55 +1016,10 @@ impl App {
         self.corpo_rx = Some(rx);
     }
 
-    fn start_corposalud_deploy_pkg(&mut self, path: String) {
-        if !self.can_apply() {
-            self.notice = Some(
-                "Se necesitan permisos de administrador para copiar archivos y fuentes.".into(),
-            );
-            return;
-        }
-        self.corpo_loading = true;
-        let dry_run = self.dry_run;
-        let (tx, rx) = mpsc::channel();
-        thread::spawn(move || {
-            let results = corposalud::deploy_package_files(&path, dry_run);
-            let refreshed = corposalud::inspect_corposalud(dry_run);
-            let _ = tx.send(CorpoWorkerMsg::ActionDone {
-                label: "CORPOSALUD: Despliegue de paquete".into(),
-                results,
-                refreshed,
-            });
-        });
-        self.corpo_rx = Some(rx);
-    }
-
     fn on_key_corposalud(&mut self, code: KeyCode) {
         if self.corpo_loading {
             return;
         }
-        if self.corpo_editing_pkg {
-            match code {
-                KeyCode::Esc => {
-                    self.corpo_editing_pkg = false;
-                }
-                KeyCode::Backspace => {
-                    self.corpo_pkg_input.pop();
-                }
-                KeyCode::Enter => {
-                    let path = self.corpo_pkg_input.trim().to_string();
-                    if path.is_empty() {
-                        self.notice = Some("Escribe la ruta de la carpeta/USB del paquete CORPOSALUD.".into());
-                    } else {
-                        self.corpo_editing_pkg = false;
-                        self.start_corposalud_deploy_pkg(path);
-                    }
-                }
-                KeyCode::Char(c) => self.corpo_pkg_input.push(c),
-                _ => {}
-            }
-            return;
-        }
-
         let len = self.corpo_report.as_ref().map(|r| r.checks.len()).unwrap_or(0);
         match code {
             KeyCode::Up | KeyCode::Char('k') if len > 0 => {
@@ -1082,9 +1031,6 @@ impl App {
                 self.detail_scroll = 0;
             }
             KeyCode::Char('a') | KeyCode::Char('A') => self.start_corposalud_autofix(),
-            KeyCode::Char('p') | KeyCode::Char('P') => {
-                self.corpo_editing_pkg = true;
-            }
             KeyCode::Char('r') | KeyCode::Char('R') => self.start_corposalud_scan(),
             KeyCode::Char('g') | KeyCode::Char('G') => {
                 if let Some(rep) = self.corpo_report.clone() {

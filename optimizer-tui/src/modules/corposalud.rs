@@ -49,7 +49,6 @@ pub struct CorpoCheck {
     pub detail: String,
     pub recommendation: String,
     pub auto_fixable: bool,
-    pub needs_package: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -267,204 +266,6 @@ pub fn apply_auto_fixes(dry_run: bool) -> Vec<CorpoActionResult> {
     results
 }
 
-/// Deploys `tnsnames.ora`, `SQL.INI`, and `ADMON` fonts from a local CORPOSALUD package folder or USB.
-pub fn deploy_package_files(pkg_dir: &str, dry_run: bool) -> Vec<CorpoActionResult> {
-    let trimmed = pkg_dir.trim().trim_matches('"');
-    if trimmed.is_empty() {
-        return vec![CorpoActionResult {
-            title: "Ruta del paquete CORPOSALUD".into(),
-            ok: false,
-            detail: "Debes indicar la carpeta donde están SQL Y TNSNAME y ADMON.".into(),
-        }];
-    }
-
-    if dry_run || !cfg!(target_os = "windows") {
-        return vec![
-            CorpoActionResult {
-                title: "Desplegar tnsnames.ora".into(),
-                ok: true,
-                detail: format!("[SIMULADO] Copiar tnsnames.ora desde {trimmed} -> {DEFAULT_ORACLE_HOME}\\NETWORK\\ADMIN"),
-            },
-            CorpoActionResult {
-                title: "Desplegar SQL.INI".into(),
-                ok: true,
-                detail: format!("[SIMULADO] Copiar SQL.INI desde {trimmed} -> C:\\Centura y C:\\Program Files (x86)\\Centura"),
-            },
-            CorpoActionResult {
-                title: "Instalar fuentes ADMON".into(),
-                ok: true,
-                detail: format!("[SIMULADO] Registrar fuentes .ttf/.otf desde {trimmed}\\ADMON en C:\\Windows\\Fonts"),
-            },
-        ];
-    }
-
-    let root = PathBuf::from(trimmed);
-    if !root.exists() {
-        return vec![CorpoActionResult {
-            title: "Ruta del paquete CORPOSALUD".into(),
-            ok: false,
-            detail: format!("No existe la carpeta '{trimmed}'."),
-        }];
-    }
-
-    let mut results = Vec::new();
-    let sql_dir = find_subdir_ci(&root, &["SQL Y TNSNAME", "SQL_Y_TNSNAME", "SQL"]).unwrap_or_else(|| root.clone());
-
-    // 1. Deploy tnsnames.ora
-    let tns_src = find_file_ci(&sql_dir, &["tnsnames.ora", "tsname.ora", "tnsnames"])
-        .or_else(|| find_file_ci(&root, &["tnsnames.ora", "tsname.ora"]));
-    match (detect_oracle_home(), tns_src) {
-        (Some(ora_home), Some(src)) => {
-            let dest_dir = PathBuf::from(&ora_home).join("NETWORK").join("ADMIN");
-            let dest = dest_dir.join("tnsnames.ora");
-            results.push(backup_and_copy("Desplegar tnsnames.ora", &src, &dest));
-        }
-        (None, _) => results.push(CorpoActionResult {
-            title: "Desplegar tnsnames.ora".into(),
-            ok: false,
-            detail: "Oracle 10g no detectado. Instala Oracle primero.".into(),
-        }),
-        (_, None) => results.push(CorpoActionResult {
-            title: "Desplegar tnsnames.ora".into(),
-            ok: false,
-            detail: format!("No se encontró tnsnames.ora ni TSNAME.ORA en {}", sql_dir.display()),
-        }),
-    }
-
-    // 2. Deploy SQL.INI to all detected Centura folders
-    let sql_src = find_file_ci(&sql_dir, &["sql.ini"]).or_else(|| find_file_ci(&root, &["sql.ini"]));
-    let centura_dirs = detect_centura_dirs();
-    if centura_dirs.is_empty() {
-        results.push(CorpoActionResult {
-            title: "Desplegar SQL.INI".into(),
-            ok: false,
-            detail: "No se detectó Centura 1.5 ni 2.1 instalado.".into(),
-        });
-    } else if let Some(src) = sql_src {
-        for dir in &centura_dirs {
-            let dest = PathBuf::from(dir).join("SQL.INI");
-            results.push(backup_and_copy(
-                &format!("Desplegar SQL.INI ({dir})"),
-                &src,
-                &dest,
-            ));
-        }
-    } else {
-        results.push(CorpoActionResult {
-            title: "Desplegar SQL.INI".into(),
-            ok: false,
-            detail: format!("No se encontró SQL.INI en {}", sql_dir.display()),
-        });
-    }
-
-    // 3. Install fonts from ADMON
-    let fonts_src = find_subdir_ci(&root, &["ADMON", "FUENTES", "FONTS"]);
-    if let Some(fdir) = fonts_src {
-        results.push(install_fonts_from_dir(&fdir));
-    } else {
-        results.push(CorpoActionResult {
-            title: "Instalar fuentes ADMON".into(),
-            ok: true,
-            detail: "Carpeta ADMON no encontrada en esa ruta (omitido).".into(),
-        });
-    }
-
-    results
-}
-
-fn backup_and_copy(title: &str, src: &Path, dest: &Path) -> CorpoActionResult {
-    if let Some(parent) = dest.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    if dest.exists() {
-        let bak = dest.with_extension("bak");
-        let _ = fs::copy(dest, &bak);
-    }
-    match fs::copy(src, dest) {
-        Ok(_) => CorpoActionResult {
-            title: title.into(),
-            ok: true,
-            detail: format!("Copiado a {} (respaldo .bak si existía).", dest.display()),
-        },
-        Err(e) => CorpoActionResult {
-            title: title.into(),
-            ok: false,
-            detail: format!("Error copiando a {}: {e}", dest.display()),
-        },
-    }
-}
-
-fn install_fonts_from_dir(dir: &Path) -> CorpoActionResult {
-    let win_fonts = PathBuf::from(
-        std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into()),
-    )
-    .join("Fonts");
-
-    let mut installed = 0usize;
-    let mut failed = 0usize;
-    if let Ok(entries) = fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let ext = path
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(|e| e.to_ascii_lowercase())
-                .unwrap_or_default();
-            if ext != "ttf" && ext != "otf" {
-                continue;
-            }
-            let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            let dest = win_fonts.join(file_name);
-            if fs::copy(&path, &dest).is_ok() {
-                let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or(file_name);
-                let reg_name = if ext == "otf" {
-                    format!("{stem} (OpenType)")
-                } else {
-                    format!("{stem} (TrueType)")
-                };
-                let mut cmd = Command::new(system_tool("reg.exe"));
-                cmd.args([
-                    "add",
-                    r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts",
-                    "/v",
-                    &reg_name,
-                    "/t",
-                    "REG_SZ",
-                    "/d",
-                    file_name,
-                    "/f",
-                ]);
-                if is_wow64() {
-                    cmd.arg("/reg:64");
-                }
-                if cmd.output().map(|o| o.status.success()).unwrap_or(false) {
-                    installed += 1;
-                } else {
-                    failed += 1;
-                }
-            } else {
-                failed += 1;
-            }
-        }
-    }
-
-    if installed == 0 && failed == 0 {
-        CorpoActionResult {
-            title: "Instalar fuentes ADMON".into(),
-            ok: true,
-            detail: format!("No se encontraron archivos .ttf/.otf en {}.", dir.display()),
-        }
-    } else {
-        CorpoActionResult {
-            title: "Instalar fuentes ADMON".into(),
-            ok: failed == 0,
-            detail: format!("{installed} fuente(s) instaladas, {failed} con error (reinicia sesión si no aparecen)."),
-        }
-    }
-}
-
 fn neutralize_oci32(dry_run: bool) -> CorpoActionResult {
     if dry_run || !cfg!(target_os = "windows") {
         return CorpoActionResult {
@@ -635,7 +436,6 @@ fn check_netfx3() -> CorpoCheck {
             detail: "Instalado y activo en Windows.".into(),
             recommendation: "Sin acción requerida.".into(),
             auto_fixable: true,
-            needs_package: false,
         }
     } else {
         CorpoCheck {
@@ -644,7 +444,6 @@ fn check_netfx3() -> CorpoCheck {
             detail: "No está habilitado (requerido antes de Oracle 10g).".into(),
             recommendation: "Presiona A (Auto-configurar) para activarlo con DISM.".into(),
             auto_fixable: true,
-            needs_package: false,
         }
     }
 }
@@ -657,7 +456,6 @@ fn check_oracle_client(oracle_home: Option<&str>) -> CorpoCheck {
             detail: format!("Detectado en {home}"),
             recommendation: "Verifica que la instalación sea tipo 'Administrador'.".into(),
             auto_fixable: false,
-            needs_package: false,
         }
     } else {
         CorpoCheck {
@@ -666,7 +464,6 @@ fn check_oracle_client(oracle_home: Option<&str>) -> CorpoCheck {
             detail: format!("No encontrado en {DEFAULT_ORACLE_HOME} ni en registro."),
             recommendation: "Instalar manualmente desde la ISO de Oracle 10g (tipo Administrador).".into(),
             auto_fixable: false,
-            needs_package: false,
         }
     }
 }
@@ -677,9 +474,8 @@ fn check_tnsnames(oracle_home: Option<&str>) -> CorpoCheck {
             title: "Archivo tnsnames.ora",
             status: CheckStatus::Missing,
             detail: "Oracle 10g aún no está instalado.".into(),
-            recommendation: "Instala Oracle 10g y luego presiona P para desplegar tnsnames.ora.".into(),
+            recommendation: "Instala Oracle 10g y luego copia tnsnames.ora en NETWORK\\ADMIN.".into(),
             auto_fixable: false,
-            needs_package: true,
         };
     };
 
@@ -692,9 +488,8 @@ fn check_tnsnames(oracle_home: Option<&str>) -> CorpoCheck {
                 title: "Archivo tnsnames.ora",
                 status: CheckStatus::Ok,
                 detail: format!("Presente en {} ({len} bytes).", path.display()),
-                recommendation: "Puedes sobrescribirlo desde el paquete con la tecla P si cambió el servidor.".into(),
+                recommendation: "Sin acción requerida (reemplázalo manualmente solo si cambia el servidor).".into(),
                 auto_fixable: false,
-                needs_package: true,
             };
         }
     }
@@ -703,9 +498,8 @@ fn check_tnsnames(oracle_home: Option<&str>) -> CorpoCheck {
         title: "Archivo tnsnames.ora",
         status: CheckStatus::Missing,
         detail: format!("No encontrado o vacío en {}", admin_dir.display()),
-        recommendation: "Presiona P y apunta a la carpeta del paquete CORPOSALUD (SQL Y TNSNAME).".into(),
+        recommendation: "Copia tnsnames.ora desde SQL Y TNSNAME hacia NETWORK\\ADMIN.".into(),
         auto_fixable: false,
-        needs_package: true,
     }
 }
 
@@ -724,7 +518,6 @@ fn check_nls_lang(oracle_installed: bool) -> CorpoCheck {
             detail: format!("Correcto: {EXPECTED_NLS_LANG}"),
             recommendation: "Sin acción requerida.".into(),
             auto_fixable: true,
-            needs_package: false,
         }
     } else {
         let status = if env_val.is_some() || ora_val.is_some() {
@@ -742,7 +535,6 @@ fn check_nls_lang(oracle_installed: bool) -> CorpoCheck {
             ),
             recommendation: "Presiona A para corregir automáticamente en Sistema y WOW6432Node.".into(),
             auto_fixable: true,
-            needs_package: false,
         }
     }
 }
@@ -756,7 +548,6 @@ fn check_centura_15() -> CorpoCheck {
             detail: "No encontrado en C:\\Centura.".into(),
             recommendation: "Instalar desde Corposalud.iso (Custom + PTF4) si esta PC usa módulos de Salud.".into(),
             auto_fixable: false,
-            needs_package: true,
         };
     }
     if find_file_ci(dir, &["sql.ini"]).is_some() {
@@ -764,18 +555,16 @@ fn check_centura_15() -> CorpoCheck {
             title: "Centura 1.5 (Salud)",
             status: CheckStatus::Ok,
             detail: "Detectado en C:\\Centura con SQL.INI presente.".into(),
-            recommendation: "Usa P si necesitas reemplazar SQL.INI con el del paquete.".into(),
+            recommendation: "Sin acción requerida.".into(),
             auto_fixable: false,
-            needs_package: true,
         }
     } else {
         CorpoCheck {
             title: "Centura 1.5 (Salud)",
             status: CheckStatus::Warning,
             detail: "Carpeta C:\\Centura detectada, pero falta SQL.INI.".into(),
-            recommendation: "Presiona P para copiar SQL.INI desde la carpeta SQL Y TNSNAME.".into(),
+            recommendation: "Copia SQL.INI desde SQL Y TNSNAME hacia la carpeta de Centura.".into(),
             auto_fixable: false,
-            needs_package: true,
         }
     }
 }
@@ -792,7 +581,6 @@ fn check_centura_21() -> CorpoCheck {
             detail: "No encontrado en Program Files (x86)\\Centura.".into(),
             recommendation: "Instalar desde Corposalud.iso + PTF4 + Deploy si esta PC usa ADM/RRHH.".into(),
             auto_fixable: false,
-            needs_package: true,
         };
     };
 
@@ -803,16 +591,14 @@ fn check_centura_21() -> CorpoCheck {
             detail: format!("Detectado en {path_str} con SQL.INI presente."),
             recommendation: "Recuerda que en 2.1 son obligatorios PTF4 y Deploy.".into(),
             auto_fixable: false,
-            needs_package: true,
         }
     } else {
         CorpoCheck {
             title: "Centura 2.1 (ADM / RRHH)",
             status: CheckStatus::Warning,
             detail: format!("Carpeta {path_str} detectada, pero falta SQL.INI."),
-            recommendation: "Presiona P para copiar SQL.INI desde la carpeta SQL Y TNSNAME.".into(),
+            recommendation: "Copia SQL.INI desde SQL Y TNSNAME hacia la carpeta de Centura.".into(),
             auto_fixable: false,
-            needs_package: true,
         }
     }
 }
@@ -825,7 +611,6 @@ fn check_oci32_conflict(centura_dirs: &[String]) -> CorpoCheck {
             detail: "Sin carpetas de Centura aún (volver a revisar tras instalar Centura).".into(),
             recommendation: "Una vez instalado Centura, verifica que no quede ociw32.dll.".into(),
             auto_fixable: true,
-            needs_package: false,
         };
     }
 
@@ -843,7 +628,6 @@ fn check_oci32_conflict(centura_dirs: &[String]) -> CorpoCheck {
             detail: "Limpio: no existe ociw32.dll en las carpetas de Centura.".into(),
             recommendation: "Sin acción requerida.".into(),
             auto_fixable: true,
-            needs_package: false,
         }
     } else {
         CorpoCheck {
@@ -852,7 +636,6 @@ fn check_oci32_conflict(centura_dirs: &[String]) -> CorpoCheck {
             detail: format!("Presente en: {} (causa fallos de conexión Oracle).", found.join(", ")),
             recommendation: "Presiona A para renombrarlo a ociw32.dll.bak de forma segura.".into(),
             auto_fixable: true,
-            needs_package: false,
         }
     }
 }
@@ -872,7 +655,6 @@ fn check_smb1() -> CorpoCheck {
             detail: "Controlador SMB 1.0 (mrxsmb10) habilitado.".into(),
             recommendation: "Presiona A si quieres asegurar que 'Eliminación automática' esté desactivada.".into(),
             auto_fixable: true,
-            needs_package: false,
         }
     } else {
         CorpoCheck {
@@ -881,7 +663,6 @@ fn check_smb1() -> CorpoCheck {
             detail: "SMB 1.0 deshabilitado (puede impedir entrar al servidor Samba).".into(),
             recommendation: "Presiona A para activar Cliente/Servidor SMB 1.0 y desactivar auto-eliminación.".into(),
             auto_fixable: true,
-            needs_package: false,
         }
     }
 }
@@ -899,7 +680,6 @@ fn check_regional() -> CorpoCheck {
             detail: format!("Locale: {locale} | Fecha: {date} | Decimal: '{dec}'"),
             recommendation: "Sin acción requerida.".into(),
             auto_fixable: true,
-            needs_package: false,
         }
     } else {
         CorpoCheck {
@@ -908,7 +688,6 @@ fn check_regional() -> CorpoCheck {
             detail: format!("Locale: {locale} | Fecha: '{date}' | Decimal: '{dec}' (esperado dd/MM/yyyy y ',')"),
             recommendation: "Presiona A para ajustar fecha dd/MM/yyyy y separador decimal ','.".into(),
             auto_fixable: true,
-            needs_package: false,
         }
     }
 }
@@ -941,7 +720,6 @@ fn check_companion_apps() -> CorpoCheck {
             detail: "doPDF: instalado | Adobe Reader: instalado.".into(),
             recommendation: "Sin acción requerida.".into(),
             auto_fixable: false,
-            needs_package: false,
         },
         (d, a) => CorpoCheck {
             title: "Complementarios (doPDF + Adobe Reader)",
@@ -953,7 +731,6 @@ fn check_companion_apps() -> CorpoCheck {
             ),
             recommendation: "Instalar doPDF (Softland) y/o Adobe Acrobat Reader manualmente.".into(),
             auto_fixable: false,
-            needs_package: false,
         },
     }
 }
@@ -994,7 +771,6 @@ fn check_server_connectivity(ip: &str) -> CorpoCheck {
             detail: format!("{ip}: SMB (445) OK | Oracle Listener (1521) OK."),
             recommendation: "Conectividad de red correcta hacia el servidor de sistemas.".into(),
             auto_fixable: false,
-            needs_package: false,
         }
     } else if smb_ok || ora_ok {
         CorpoCheck {
@@ -1007,7 +783,6 @@ fn check_server_connectivity(ip: &str) -> CorpoCheck {
             ),
             recommendation: "Verifica firewall o puerto Oracle/Samba en la LAN de CORPOSALUD.".into(),
             auto_fixable: false,
-            needs_package: false,
         }
     } else {
         CorpoCheck {
@@ -1016,7 +791,6 @@ fn check_server_connectivity(ip: &str) -> CorpoCheck {
             detail: format!("Sin respuesta en {ip} (puertos 445 y 1521, timeout 800ms)."),
             recommendation: "Verifica que la PC esté conectada a la red interna de CORPOSALUD.".into(),
             auto_fixable: false,
-            needs_package: false,
         }
     }
 }
@@ -1044,22 +818,6 @@ pub fn find_file_ci(dir: &Path, names: &[&str]) -> Option<PathBuf> {
     None
 }
 
-fn find_subdir_ci(dir: &Path, names: &[&str]) -> Option<PathBuf> {
-    let entries = fs::read_dir(dir).ok()?;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            if let Some(fname) = path.file_name().and_then(|n| n.to_str()) {
-                let lower = fname.to_ascii_lowercase();
-                if names.iter().any(|target| lower == target.to_ascii_lowercase()) {
-                    return Some(path);
-                }
-            }
-        }
-    }
-    None
-}
-
 fn simulated_report() -> CorpoReport {
     CorpoReport {
         oracle_home: Some(DEFAULT_ORACLE_HOME.into()),
@@ -1071,7 +829,6 @@ fn simulated_report() -> CorpoReport {
                 detail: "[Simulado] Instalado y activo.".into(),
                 recommendation: "Sin acción requerida.".into(),
                 auto_fixable: true,
-                needs_package: false,
             },
             CorpoCheck {
                 title: "Oracle 10g Client (Administrador)",
@@ -1079,15 +836,13 @@ fn simulated_report() -> CorpoReport {
                 detail: format!("[Simulado] Detectado en {DEFAULT_ORACLE_HOME}"),
                 recommendation: "Verifica instalación tipo Administrador.".into(),
                 auto_fixable: false,
-                needs_package: false,
             },
             CorpoCheck {
                 title: "Archivo tnsnames.ora",
                 status: CheckStatus::Missing,
                 detail: "[Simulado] No encontrado en NETWORK\\ADMIN.".into(),
-                recommendation: "Presiona P y apunta a la carpeta SQL Y TNSNAME.".into(),
+                recommendation: "Copia tnsnames.ora desde SQL Y TNSNAME hacia NETWORK\\ADMIN.".into(),
                 auto_fixable: false,
-                needs_package: true,
             },
             CorpoCheck {
                 title: "NLS_LANG (Sistema + WOW6432Node)",
@@ -1095,23 +850,20 @@ fn simulated_report() -> CorpoReport {
                 detail: "[Simulado] Sistema: NO DEFINIDA | WOW6432Node: AMERICAN_AMERICA.WE8MSWIN1252".into(),
                 recommendation: "Presiona A para corregir automáticamente a LATIN AMERICAN SPANISH_AMERICA.WE8ISO8859P1.".into(),
                 auto_fixable: true,
-                needs_package: false,
             },
             CorpoCheck {
                 title: "Centura 1.5 (Salud)",
                 status: CheckStatus::Ok,
                 detail: "[Simulado] C:\\Centura con SQL.INI presente.".into(),
-                recommendation: "Usa P si deseas actualizar SQL.INI.".into(),
+                recommendation: "Sin acción requerida.".into(),
                 auto_fixable: false,
-                needs_package: true,
             },
             CorpoCheck {
                 title: "Centura 2.1 (ADM / RRHH)",
                 status: CheckStatus::Warning,
                 detail: "[Simulado] C:\\Program Files (x86)\\Centura sin SQL.INI.".into(),
-                recommendation: "Presiona P para copiar SQL.INI.".into(),
+                recommendation: "Copia SQL.INI desde SQL Y TNSNAME hacia la carpeta de Centura.".into(),
                 auto_fixable: false,
-                needs_package: true,
             },
             CorpoCheck {
                 title: "Conflicto ociw32.dll (OCI32)",
@@ -1119,7 +871,6 @@ fn simulated_report() -> CorpoReport {
                 detail: "[Simulado] Encontrado C:\\Centura\\ociw32.dll (bloquea conexión Oracle).".into(),
                 recommendation: "Presiona A para renombrarlo a ociw32.dll.bak.".into(),
                 auto_fixable: true,
-                needs_package: false,
             },
             CorpoCheck {
                 title: "SMB 1.0 / CIFS (Conexión Samba)",
@@ -1127,7 +878,6 @@ fn simulated_report() -> CorpoReport {
                 detail: "[Simulado] SMB 1.0 deshabilitado en Windows 10.".into(),
                 recommendation: "Presiona A para activar SMB 1.0 y desactivar auto-eliminación.".into(),
                 auto_fixable: true,
-                needs_package: false,
             },
             CorpoCheck {
                 title: "Configuración regional (es-VE / LatAm)",
@@ -1135,7 +885,6 @@ fn simulated_report() -> CorpoReport {
                 detail: "[Simulado] Fecha: 'M/d/yyyy' | Decimal: '.'".into(),
                 recommendation: "Presiona A para ajustar a dd/MM/yyyy y coma decimal.".into(),
                 auto_fixable: true,
-                needs_package: false,
             },
             CorpoCheck {
                 title: "Complementarios (doPDF + Adobe Reader)",
@@ -1143,7 +892,6 @@ fn simulated_report() -> CorpoReport {
                 detail: "[Simulado] doPDF: FALTA | Adobe Reader: OK".into(),
                 recommendation: "Instalar doPDF (Softland) manualmente.".into(),
                 auto_fixable: false,
-                needs_package: false,
             },
             CorpoCheck {
                 title: "Red hacia servidor (10.34.0.1)",
@@ -1151,7 +899,6 @@ fn simulated_report() -> CorpoReport {
                 detail: "[Simulado] Modo simulación: prueba TCP desactivada.".into(),
                 recommendation: "En Windows real verifica alcance a 10.34.0.1:445 y :1521.".into(),
                 auto_fixable: false,
-                needs_package: false,
             },
         ],
     }
@@ -1183,9 +930,5 @@ mod tests {
         let fixes = apply_auto_fixes(true);
         assert!(fixes.len() >= 6);
         assert!(fixes.iter().all(|r| r.ok));
-
-        let deploy = deploy_package_files(r"D:\CORPOSALUD", true);
-        assert_eq!(deploy.len(), 3);
-        assert!(deploy.iter().all(|r| r.ok));
     }
 }
