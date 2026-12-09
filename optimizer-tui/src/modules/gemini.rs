@@ -15,7 +15,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 const KEY_FILE: &str = "gemini.key";
-const GEMINI_MODEL: &str = "gemini-2.5-flash";
+const GEMINI_MODEL: &str = "gemini-3.1-flash-lite";
 pub const MAX_ITERATIONS: usize = 4;
 
 pub const PRESET_PROBLEMS: [(&str, &str); 5] = [
