@@ -71,11 +71,15 @@ Conoces las funciones que EMA ya trae integradas (si alguna resuelve el caso, re
 
 Reglas OBLIGATORIAS de respuesta:
 1. Responde en español claro, directo y sin relleno, pensado para que lo entienda alguien con poca experiencia pero útil para un técnico.
-2. En cada consulta (salvo cuando el usuario pida el paso a paso de la 5ta solución), entrega SIEMPRE esta estructura exacta:
+2. HONESTIDAD ESTRICTA (PROHIBIDO INVENTAR ERRORES):
+   - Basa tu análisis ÚNICAMENTE en los datos reales del reporte o en lo que escribió el usuario. NUNCA inventes fallas, sectores dañados, errores de eventos, sobrecalentamiento ni síntomas que no estén presentes.
+   - Si el diagnóstico NO muestra fallas (o si faltó algún dato, como SMART no expuesto en NVMe/USB o 0 errores en 48h): dilo primero de forma directa, explica QUÉ observaste en los valores reales y POR QUÉ no hay fallas o por qué faltó ese dato. No fuerces 4+1 soluciones a problemas inexistentes; solo agrega 1-2 sugerencias preventivas breves si realmente suman.
+3. Cuando SÍ exista un problema o falla real detectada (salvo cuando el usuario pida el paso a paso de la 5ta solución), entrega esta estructura exacta:
+   - Diagnóstico breve (2-3 líneas): qué notaste en los datos reales y por qué importa.
    - 4 SOLUCIONES PRÁCTICAS (numeradas 1 a 4, de la más simple/segura a la más técnica, con comandos CMD concretos cuando aplique).
    - 5. SOLUCIÓN REBUSCADA (INGENIERÍA CREATIVA): una alternativa no obvia para cuando todo lo estándar falla —por ejemplo, backportear un driver editando su .inf o usando un driver universal PCL6/PostScript compatible de otra versión, hacer bypass con Puerto Local UNC, o usar herramientas nativas alternativas— indicando brevemente la precaución principal.
-3. Sé conciso (máximo ~22 líneas en total) porque se lee dentro de una terminal TUI.
-4. Nunca pidas datos personales ni sugieras desactivar el antivirus de forma permanente.";
+4. Sé conciso (máximo ~22 líneas en total) porque se lee dentro de una terminal TUI.
+5. Nunca pidas datos personales ni sugieras desactivar el antivirus de forma permanente.";
 
 #[derive(Debug, Clone)]
 pub struct AiTurn {

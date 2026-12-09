@@ -54,30 +54,60 @@ impl DiskReport {
     /// Produces a compact sanitized summary for EMA's Gemini Assistant.
     pub fn to_ai_prompt(&self) -> String {
         let mut out = String::from("Reporte de salud de discos en EMA:\n");
-        for d in &self.disks {
-            out.push_str(&format!(
-                "- {} ({} GB, {}, estado WMI: {}, diagnóstico: {})\n",
-                d.model, d.size_gb, d.interface, d.status, d.verdict
-            ));
-            if d.smart.available {
+        let mut has_issues = false;
+
+        if self.disks.is_empty() {
+            out.push_str("- Discos físicos: No se pudieron detectar vía WMI.\n");
+        } else {
+            for d in &self.disks {
+                if d.health != HealthLevel::Ok {
+                    has_issues = true;
+                }
                 out.push_str(&format!(
-                    "  SMART: temp={:?}°C, horas={:?}, reasignados={:?}, pendientes={:?}, incorregibles={:?}, vidaSSD={:?}%\n",
-                    d.smart.temperature_c,
-                    d.smart.power_on_hours,
-                    d.smart.reallocated_sectors,
-                    d.smart.pending_sectors,
-                    d.smart.uncorrectable_sectors,
-                    d.smart.ssd_life_pct
+                    "- {} ({} GB, {}, estado WMI: {}, diagnóstico: {})\n",
+                    d.model, d.size_gb, d.interface, d.status, d.verdict
+                ));
+                if d.smart.available {
+                    out.push_str(&format!(
+                        "  SMART: temp={:?}°C, horas={:?}, reasignados={:?}, pendientes={:?}, incorregibles={:?}, vidaSSD={:?}%\n",
+                        d.smart.temperature_c,
+                        d.smart.power_on_hours,
+                        d.smart.reallocated_sectors,
+                        d.smart.pending_sectors,
+                        d.smart.uncorrectable_sectors,
+                        d.smart.ssd_life_pct
+                    ));
+                } else {
+                    out.push_str(
+                        "  SMART: No disponible vía WMI (controlador NVMe/USB no expone atributos SMART detallados).\n",
+                    );
+                }
+            }
+        }
+
+        if self.partitions.is_empty() {
+            out.push_str("- Particiones: No se detectaron particiones locales.\n");
+        } else {
+            for p in &self.partitions {
+                if p.used_pct >= 85 {
+                    has_issues = true;
+                }
+                out.push_str(&format!(
+                    "- Partición {} ({}): {}% usada ({:.1} GB libres de {:.1} GB)\n",
+                    p.drive, p.fs, p.used_pct, p.free_gb, p.total_gb
                 ));
             }
         }
-        for p in &self.partitions {
-            out.push_str(&format!(
-                "- Partición {} ({}): {}% usada ({:.1} GB libres de {:.1} GB)\n",
-                p.drive, p.fs, p.used_pct, p.free_gb, p.total_gb
-            ));
+
+        if has_issues {
+            out.push_str(
+                "Analiza SOLO las alertas reales de este reporte (sin inventar fallas en discos sanos). Explica qué notaste y dame 4 soluciones prácticas + 1 solución rebuscada.",
+            );
+        } else {
+            out.push_str(
+                "No se detectaron fallas ni saturación en los discos/particiones. Explica qué observaste en los valores reales, aclara si algún disco no expuso SMART por WMI y NO inventes errores.",
+            );
         }
-        out.push_str("Analiza el estado de estos discos y dame 4 soluciones prácticas + 1 solución rebuscada.");
         out
     }
 }

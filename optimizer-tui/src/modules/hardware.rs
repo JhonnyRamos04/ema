@@ -63,7 +63,8 @@ impl DiagnosticReport {
     /// Produces a compact sanitized summary suitable for EMA's Gemini Assistant.
     pub fn to_ai_prompt(&self) -> String {
         let mut s = format!(
-            "Auto-diagnóstico EMA:\n- CPU: {} ({} / {} MHz, carga {}%{})\n- RAM: {}% usada ({} / {} MB)\n",
+            "Auto-diagnóstico EMA (estado general: {}):\n- CPU: {} ({} / {} MHz, carga {}%{})\n- RAM: {}% usada ({} / {} MB)\n",
+            self.overall.badge(),
             self.cpu_name,
             self.cpu_current_mhz,
             self.cpu_max_mhz,
@@ -73,16 +74,22 @@ impl DiagnosticReport {
             self.ram_used_mb,
             self.ram_total_mb
         );
-        for d in &self.disks {
-            s.push_str(&format!(
-                "- Disco: {} ({} GB, estado: {}, SMART alerta: {})\n",
-                d.model,
-                d.size_gb,
-                d.status,
-                if d.smart_predict_fail { "SI" } else { "NO" }
-            ));
+        if self.disks.is_empty() {
+            s.push_str("- Discos: No se pudieron leer vía WMI.\n");
+        } else {
+            for d in &self.disks {
+                s.push_str(&format!(
+                    "- Disco: {} ({} GB, estado WMI: {}, SMART alerta: {})\n",
+                    d.model,
+                    d.size_gb,
+                    d.status,
+                    if d.smart_predict_fail { "SI" } else { "NO" }
+                ));
+            }
         }
-        if !self.events.is_empty() {
+        if self.events.is_empty() {
+            s.push_str("- Errores recientes (48h): Ninguno registrado en System ni Application.\n");
+        } else {
             s.push_str("- Errores recientes (48h):\n");
             for ev in self.events.iter().take(5) {
                 s.push_str(&format!(
@@ -91,7 +98,15 @@ impl DiagnosticReport {
                 ));
             }
         }
-        s.push_str("Analiza estas fallas y dame 4 soluciones prácticas + 1 solución rebuscada.");
+        if self.overall == HealthLevel::Ok {
+            s.push_str(
+                "No se detectaron fallas automáticas. Explica qué observaste en los valores reales, por qué el diagnóstico dio OK (o si faltó algún dato) y NO inventes errores.",
+            );
+        } else {
+            s.push_str(
+                "Analiza SOLO las fallas y avisos reales de este reporte (sin inventar otros). Explica qué notaste y dame 4 soluciones prácticas + 1 solución rebuscada.",
+            );
+        }
         s
     }
 }
