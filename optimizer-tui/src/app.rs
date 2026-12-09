@@ -1,3 +1,4 @@
+use crate::modules::corposalud::{self, CorpoActionResult, CorpoReport};
 use crate::modules::disks::{self, DiskReport};
 use crate::modules::gemini::{
     self, AiAnswer, AiTurn, FOLLOWUP_OPTIONS, MAX_ITERATIONS, PRESET_PROBLEMS,
@@ -40,6 +41,7 @@ pub enum Screen {
     PrinterConfirm,
     PrinterRunning,
     PrinterDone,
+    Corposalud,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -143,6 +145,15 @@ enum PrinterProgressMsg {
     Finished(Option<String>),
 }
 
+enum CorpoWorkerMsg {
+    Report(CorpoReport),
+    ActionDone {
+        label: String,
+        results: Vec<CorpoActionResult>,
+        refreshed: CorpoReport,
+    },
+}
+
 #[derive(Debug, Default)]
 pub struct RunState {
     pub plan: Vec<usize>,
@@ -236,6 +247,12 @@ pub struct App {
     pub printer_cfg: PrinterConfig,
     pub printer_field_index: usize,
     pub printer_run: PrinterRunState,
+    pub corpo_loading: bool,
+    pub corpo_report: Option<CorpoReport>,
+    pub corpo_cursor: usize,
+    pub corpo_editing_pkg: bool,
+    pub corpo_pkg_input: String,
+    pub corpo_last_actions: Vec<CorpoActionResult>,
     pub detail_scroll: u16,
     pub should_quit: bool,
     rx: Option<Receiver<ProgressMsg>>,
@@ -243,6 +260,7 @@ pub struct App {
     ai_rx: Option<Receiver<AiAnswer>>,
     diag_rx: Option<Receiver<DiagnosticReport>>,
     disks_rx: Option<Receiver<DiskReport>>,
+    corpo_rx: Option<Receiver<CorpoWorkerMsg>>,
 }
 
 impl App {
@@ -283,6 +301,12 @@ impl App {
             printer_cfg: PrinterConfig::default(),
             printer_field_index: 0,
             printer_run: PrinterRunState::default(),
+            corpo_loading: false,
+            corpo_report: None,
+            corpo_cursor: 0,
+            corpo_editing_pkg: false,
+            corpo_pkg_input: String::new(),
+            corpo_last_actions: Vec::new(),
             detail_scroll: 0,
             should_quit: false,
             rx: None,
@@ -290,6 +314,7 @@ impl App {
             ai_rx: None,
             diag_rx: None,
             disks_rx: None,
+            corpo_rx: None,
         }
     }
 
@@ -337,7 +362,8 @@ impl App {
         // Global detail-pane scroll keys (ignored while typing free text).
         let typing = self.ai_editing_key
             || (self.screen == Screen::AiAssistant && self.ai_stage == AiStage::TypeCustom)
-            || self.screen == Screen::PrinterForm;
+            || self.screen == Screen::PrinterForm
+            || self.corpo_editing_pkg;
         if !typing {
             match key.code {
                 KeyCode::PageUp => {
@@ -381,6 +407,7 @@ impl App {
             Screen::PrinterMode => self.on_key_printer_mode(key.code),
             Screen::PrinterForm => self.on_key_printer_form(key.code),
             Screen::PrinterConfirm => self.on_key_printer_confirm(key.code),
+            Screen::Corposalud => self.on_key_corposalud(key.code),
         }
 
         if self.screen != prev_screen {
@@ -389,7 +416,7 @@ impl App {
     }
 
     fn on_key_main_menu(&mut self, code: KeyCode) {
-        const ITEMS: usize = 7;
+        const ITEMS: usize = 8;
         match code {
             KeyCode::Up | KeyCode::Char('k') => self.menu_index = (self.menu_index + ITEMS - 1) % ITEMS,
             KeyCode::Down | KeyCode::Char('j') => self.menu_index = (self.menu_index + 1) % ITEMS,
@@ -400,6 +427,7 @@ impl App {
             KeyCode::Char('5') => self.menu_index = 4,
             KeyCode::Char('6') => self.menu_index = 5,
             KeyCode::Char('7') => self.menu_index = 6,
+            KeyCode::Char('8') => self.menu_index = 7,
             KeyCode::Enter => match self.menu_index {
                 0 => self.screen = Screen::Home,
                 1 => {
@@ -421,10 +449,15 @@ impl App {
                     self.ai_editing_key = false;
                     self.screen = Screen::AiAssistant;
                 }
-                _ => {
+                6 => {
                     self.history = load_history();
                     self.history_cursor = 0;
                     self.screen = Screen::History;
+                }
+                _ => {
+                    self.corpo_editing_pkg = false;
+                    self.screen = Screen::Corposalud;
+                    self.start_corposalud_scan();
                 }
             },
             KeyCode::Esc | KeyCode::Char('q') => self.should_quit = true,
@@ -956,6 +989,116 @@ impl App {
         }
     }
 
+    fn start_corposalud_scan(&mut self) {
+        self.corpo_loading = true;
+        let dry_run = self.dry_run;
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let rep = corposalud::inspect_corposalud(dry_run);
+            let _ = tx.send(CorpoWorkerMsg::Report(rep));
+        });
+        self.corpo_rx = Some(rx);
+    }
+
+    fn start_corposalud_autofix(&mut self) {
+        if !self.can_apply() {
+            self.notice = Some(
+                "Se necesitan permisos de administrador para auto-configurar CORPOSALUD.".into(),
+            );
+            return;
+        }
+        self.corpo_loading = true;
+        let dry_run = self.dry_run;
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let results = corposalud::apply_auto_fixes(dry_run);
+            let refreshed = corposalud::inspect_corposalud(dry_run);
+            let _ = tx.send(CorpoWorkerMsg::ActionDone {
+                label: "CORPOSALUD: Auto-configuración Windows".into(),
+                results,
+                refreshed,
+            });
+        });
+        self.corpo_rx = Some(rx);
+    }
+
+    fn start_corposalud_deploy_pkg(&mut self, path: String) {
+        if !self.can_apply() {
+            self.notice = Some(
+                "Se necesitan permisos de administrador para copiar archivos y fuentes.".into(),
+            );
+            return;
+        }
+        self.corpo_loading = true;
+        let dry_run = self.dry_run;
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let results = corposalud::deploy_package_files(&path, dry_run);
+            let refreshed = corposalud::inspect_corposalud(dry_run);
+            let _ = tx.send(CorpoWorkerMsg::ActionDone {
+                label: "CORPOSALUD: Despliegue de paquete".into(),
+                results,
+                refreshed,
+            });
+        });
+        self.corpo_rx = Some(rx);
+    }
+
+    fn on_key_corposalud(&mut self, code: KeyCode) {
+        if self.corpo_loading {
+            return;
+        }
+        if self.corpo_editing_pkg {
+            match code {
+                KeyCode::Esc => {
+                    self.corpo_editing_pkg = false;
+                }
+                KeyCode::Backspace => {
+                    self.corpo_pkg_input.pop();
+                }
+                KeyCode::Enter => {
+                    let path = self.corpo_pkg_input.trim().to_string();
+                    if path.is_empty() {
+                        self.notice = Some("Escribe la ruta de la carpeta/USB del paquete CORPOSALUD.".into());
+                    } else {
+                        self.corpo_editing_pkg = false;
+                        self.start_corposalud_deploy_pkg(path);
+                    }
+                }
+                KeyCode::Char(c) => self.corpo_pkg_input.push(c),
+                _ => {}
+            }
+            return;
+        }
+
+        let len = self.corpo_report.as_ref().map(|r| r.checks.len()).unwrap_or(0);
+        match code {
+            KeyCode::Up | KeyCode::Char('k') if len > 0 => {
+                self.corpo_cursor = (self.corpo_cursor + len - 1) % len;
+                self.detail_scroll = 0;
+            }
+            KeyCode::Down | KeyCode::Char('j') if len > 0 => {
+                self.corpo_cursor = (self.corpo_cursor + 1) % len;
+                self.detail_scroll = 0;
+            }
+            KeyCode::Char('a') | KeyCode::Char('A') => self.start_corposalud_autofix(),
+            KeyCode::Char('p') | KeyCode::Char('P') => {
+                self.corpo_editing_pkg = true;
+            }
+            KeyCode::Char('r') | KeyCode::Char('R') => self.start_corposalud_scan(),
+            KeyCode::Char('g') | KeyCode::Char('G') => {
+                if let Some(rep) = self.corpo_report.clone() {
+                    self.history = load_history();
+                    self.reset_ai_session();
+                    self.screen = Screen::AiAssistant;
+                    self.send_ai_turn(rep.to_ai_prompt());
+                }
+            }
+            KeyCode::Esc | KeyCode::Char('q') => self.screen = Screen::MainMenu,
+            _ => {}
+        }
+    }
+
     fn start_run(&mut self) {
         let plan: Vec<usize> = self
             .selected
@@ -1178,6 +1321,58 @@ impl App {
                 Err(TryRecvError::Disconnected) => {
                     self.ai_loading = false;
                     self.ai_rx = None;
+                }
+            }
+        }
+
+        if let Some(rx) = &self.corpo_rx {
+            match rx.try_recv() {
+                Ok(CorpoWorkerMsg::Report(rep)) => {
+                    self.corpo_report = Some(rep);
+                    self.corpo_loading = false;
+                    self.corpo_rx = None;
+                }
+                Ok(CorpoWorkerMsg::ActionDone {
+                    label,
+                    results,
+                    refreshed,
+                }) => {
+                    let ok_n = results.iter().filter(|r| r.ok).count();
+                    let err_n = results.len().saturating_sub(ok_n);
+                    let steps: Vec<AuditStepEntry> = results
+                        .iter()
+                        .enumerate()
+                        .map(|(i, r)| AuditStepEntry {
+                            id: format!("corpo_{i}"),
+                            title: r.title.clone(),
+                            status: if r.ok { "ok".into() } else { "failed".into() },
+                            details: vec![r.detail.clone()],
+                        })
+                        .collect();
+                    let audit = AuditReport {
+                        timestamp_unix: now_unix(),
+                        timestamp_text: String::new(),
+                        detected_os: self.os.raw_caption.clone(),
+                        profile_used: label,
+                        dry_run: self.dry_run,
+                        restore_point_status: "Cambios reversibles (.bak / registro)".into(),
+                        steps,
+                    };
+                    let _ = write_audit_report(&audit);
+                    self.corpo_last_actions = results;
+                    self.corpo_report = Some(refreshed);
+                    self.corpo_loading = false;
+                    self.corpo_rx = None;
+                    self.notice = Some(if err_n == 0 {
+                        format!("CORPOSALUD listo: {ok_n} pasos OK (re-escaneado).")
+                    } else {
+                        format!("CORPOSALUD: {ok_n} OK, {err_n} con error. Revisa el detalle.")
+                    });
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => {
+                    self.corpo_loading = false;
+                    self.corpo_rx = None;
                 }
             }
         }

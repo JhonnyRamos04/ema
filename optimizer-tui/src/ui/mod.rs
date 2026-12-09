@@ -1,4 +1,5 @@
 pub mod ai_assistant;
+pub mod corposalud;
 pub mod dashboard;
 pub mod diagnostics;
 pub mod disks;
@@ -144,6 +145,7 @@ pub fn draw(f: &mut Frame, app: &App) {
         Screen::PrinterConfirm => printers::draw_confirm(f, body, app),
         Screen::PrinterRunning => printers::draw_running(f, body, app),
         Screen::PrinterDone => printers::draw_done(f, body, app),
+        Screen::Corposalud => corposalud::draw_corposalud(f, body, app),
     }
 
     draw_footer(f, footer, app);
@@ -227,6 +229,20 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
             Screen::PrinterMode => vec![(nav, "elegir"), ("Enter", "seguir"), (scroll, "guía"), ("Esc", "menú")],
             Screen::PrinterForm => vec![("Tab", "campo"), (space, "modo"), ("Enter", "revisar"), ("Esc", "volver")],
             Screen::PrinterConfirm => vec![("Enter", "APLICAR"), (nav, "scroll"), ("Esc", "editar")],
+            Screen::Corposalud => {
+                if app.corpo_editing_pkg {
+                    vec![("Enter", "desplegar"), ("Esc", "cancelar")]
+                } else {
+                    vec![
+                        (nav, "ítem"),
+                        ("A", "auto-fix"),
+                        ("P", "paquete"),
+                        ("G", "IA"),
+                        ("R", "scan"),
+                        ("Esc", "menú"),
+                    ]
+                }
+            }
         };
         let sep = if compact { " " } else { "  " };
         let mut spans = vec![Span::raw(" ")];
@@ -309,5 +325,12 @@ mod tests {
         app.detail_scroll = 20;
         let scrolled_frame = render_to_string(&app, 80, 24);
         assert!(scrolled_frame.contains("REBUSCADA"));
+
+        app.screen = Screen::Corposalud;
+        app.detail_scroll = 0;
+        app.corpo_report = Some(crate::modules::corposalud::inspect_corposalud(true));
+        let corpo_frame = render_to_string(&app, 80, 24);
+        assert!(corpo_frame.contains("Checklist CORPOSALUD"));
+        assert!(corpo_frame.contains("NLS_LANG"));
     }
 }

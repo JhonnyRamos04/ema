@@ -2,12 +2,13 @@
 optimizer-tui/target/
 dist/
 
-# Secrets & local runtime state (NEVER commit API keys)
+# Secrets & local runtime state (NEVER commit API keys or institutional credentials)
 .env
 *.env
 !.env.example
 gemini.key
 optimizer-tui/gemini.key
+specs/corpo-ints.md
 optimizer_audit_*.json
 optimizer_history.jsonl
 *.log

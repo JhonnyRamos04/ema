@@ -18,6 +18,7 @@ pub fn draw_main_menu(f: &mut Frame, area: Rect, app: &App) {
         ("5. Conectar Impresora de Red", "Arregla 0x0000011b y conecta Win7 <-> Win10."),
         ("6. Asistente IA (EMA)", "4 soluciones + 1 rebuscada (máx. 4 turnos)."),
         ("7. Historial de cambios", "Ver qué se aplicó y resultados previos."),
+        ("8. Módulo CORPOSALUD", "Checklist y auto-config Oracle/Centura/SMB."),
     ];
 
     let items: Vec<ListItem> = menu_entries
@@ -121,7 +122,7 @@ pub fn draw_main_menu(f: &mut Frame, area: Rect, app: &App) {
             lines.push(Line::raw("  + 4 soluciones prácticas + 1 solución rebuscada."));
             lines.push(Line::raw("  + Especializado en Win 7, 10 y 11 (con base offline)."));
         }
-        _ => {
+        6 => {
             lines.push(Line::from(Span::styled(
                 "Historial de operaciones",
                 Style::default().fg(OK).bold(),
@@ -130,6 +131,16 @@ pub fn draw_main_menu(f: &mut Frame, area: Rect, app: &App) {
             lines.push(Line::raw("  + Registro local en optimizer_history.jsonl."));
             lines.push(Line::raw("  + Fecha, módulo ejecutado y detalle paso a paso."));
             lines.push(Line::raw("  + Útil para auditoría y soporte técnico."));
+        }
+        _ => {
+            lines.push(Line::from(Span::styled(
+                "Módulo CORPOSALUD (ADM / RRHH / SALUD)",
+                Style::default().fg(OK).bold(),
+            )));
+            lines.push(Line::raw(""));
+            lines.push(Line::raw("  + Checklist automático: .NET 3.5, Oracle 10g, Centura 1.5/2.1, SMB 1.0."));
+            lines.push(Line::raw("  + Auto-configura NLS_LANG (WOW6432Node), OCI32, SMB 1.0 y regional."));
+            lines.push(Line::raw("  + Despliega tnsnames.ora, SQL.INI y fuentes ADMON desde carpeta/USB."));
         }
     }
 

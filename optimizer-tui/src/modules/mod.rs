@@ -1,3 +1,4 @@
+pub mod corposalud;
 pub mod disks;
 pub mod gemini;
 pub mod hardware;
