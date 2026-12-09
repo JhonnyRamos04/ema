@@ -154,37 +154,21 @@ pub fn draw(f: &mut Frame, app: &App) {
 }
 
 fn draw_header(f: &mut Frame, area: Rect, app: &App) {
-    let compact = is_compact_width(area);
     let admin = if app.dry_run {
-        Span::styled(
-            if compact { "Simulación" } else { "Modo simulación (no se cambia nada)" },
-            Style::default().fg(WARN).bold(),
-        )
+        Span::styled("Simulación", Style::default().fg(WARN).bold())
     } else if app.is_admin {
-        Span::styled(
-            if compact { "Admin: sí" } else { "Administrador: sí" },
-            Style::default().fg(OK),
-        )
+        Span::styled("Admin: sí", Style::default().fg(OK))
     } else {
-        Span::styled(
-            if compact { "Admin: NO" } else { "Administrador: NO" },
-            Style::default().fg(BAD).bold(),
-        )
+        Span::styled("Admin: NO", Style::default().fg(BAD).bold())
     };
 
-    let mut spans = vec![
+    let spans = vec![
         Span::styled(" EMA ", Style::default().fg(Color::Black).bg(ACCENT).bold()),
         Span::raw(" "),
         Span::styled(app.os.version.label(), Style::default().bold()),
+        Span::raw("  |  "),
+        admin,
     ];
-    if !compact {
-        spans.push(Span::styled(
-            format!("  ({})", app.os.raw_caption),
-            Style::default().fg(MUTED),
-        ));
-    }
-    spans.push(Span::raw("  |  "));
-    spans.push(admin);
 
     f.render_widget(
         Paragraph::new(Line::from(spans)).block(Block::default().borders(Borders::ALL)),

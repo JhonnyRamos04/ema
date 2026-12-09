@@ -9,10 +9,10 @@
 use crate::modules::network_printers::detected_arch;
 use crate::modules::os_detect::OsInfo;
 use crate::utils::audit::AuditReport;
+use crate::utils::http;
 use serde_json::{json, Value};
 use std::fs;
 use std::path::PathBuf;
-use std::time::Duration;
 
 const KEY_FILE: &str = "gemini.key";
 const GEMINI_MODEL: &str = "gemini-3.1-flash-lite";
@@ -223,18 +223,18 @@ pub fn ask_assistant(
 
     let Some(api_key) = load_api_key() else {
         return AiAnswer {
-            source: "EMA Base Offline (sin API Key — presiona F2 para activar Gemini)".into(),
+            source: "Offline (sin clave — F2)".into(),
             body: offline_diagnosis(last_q),
         };
     };
 
     match call_gemini_api(&api_key, turns, &context) {
         Ok(text) => AiAnswer {
-            source: format!("EMA + Gemini ({GEMINI_MODEL})"),
+            source: "Gemini".into(),
             body: text,
         },
         Err(err) => AiAnswer {
-            source: format!("EMA Base Offline (sin conexión a Gemini: {err})"),
+            source: format!("Offline ({err})"),
             body: offline_diagnosis(last_q),
         },
     }
@@ -268,16 +268,13 @@ fn call_gemini_api(api_key: &str, turns: &[AiTurn], context: &str) -> Result<Str
         }
     });
 
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(8))
-        .timeout_read(Duration::from_secs(20))
-        .build();
-
-    let resp = agent
-        .post(&url)
-        .set("Content-Type", "application/json")
-        .send_json(payload)
-        .map_err(|e| format!("{e}"))?;
+    let resp = http::call_with_proxy_fallback(8, 20, |agent| {
+        agent
+            .post(&url)
+            .set("Content-Type", "application/json")
+            .send_json(payload.clone())
+    })
+    .map_err(|e| format!("{e}"))?;
 
     let body: Value = resp
         .into_json()

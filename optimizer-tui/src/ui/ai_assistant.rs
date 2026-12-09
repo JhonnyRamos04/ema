@@ -1,6 +1,6 @@
 use super::{render_scrollable_paragraph, split_responsive, ACCENT, MUTED, OK, WARN};
 use crate::app::{AiStage, App};
-use crate::modules::gemini::{self, KeySource, FOLLOWUP_OPTIONS, MAX_ITERATIONS, PRESET_PROBLEMS};
+use crate::modules::gemini::{self, FOLLOWUP_OPTIONS, MAX_ITERATIONS, PRESET_PROBLEMS};
 use ratatui::prelude::*;
 use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap};
 
@@ -12,11 +12,11 @@ fn titled(title: &str) -> Block<'static> {
 }
 
 pub fn draw_ai(f: &mut Frame, area: Rect, app: &App) {
-    let key_source = gemini::load_api_key_with_source().map(|(_, src)| src);
-    let key_status_text = match key_source {
-        Some(KeySource::Embedded) => "Gemini activo (integrado)",
-        Some(_) => "Gemini activo",
-        None => "Modo Offline (F2 para API Key)",
+    let ai_active = gemini::load_api_key().is_some();
+    let key_status_text = if ai_active {
+        "IA: Activa"
+    } else {
+        "IA: Offline (F2)"
     };
 
     // On compact heights when showing an answer, fold the status bar into the answer title
@@ -30,22 +30,22 @@ pub fn draw_ai(f: &mut Frame, area: Rect, app: &App) {
         area
     } else {
         let [top, rest] = Layout::vertical([Constraint::Length(3), Constraint::Min(8)]).areas(area);
-        let key_badge = match key_source {
-            Some(_) => Span::styled(key_status_text, Style::default().fg(OK).bold()),
-            None => Span::styled(key_status_text, Style::default().fg(WARN).bold()),
-        };
+        let key_badge = Span::styled(
+            key_status_text,
+            Style::default().fg(if ai_active { OK } else { WARN }).bold(),
+        );
         let iter_badge = Span::styled(
-            format!("Iteración {}/{}", app.ai_iteration, MAX_ITERATIONS),
+            format!("Turno {}/{}", app.ai_iteration, MAX_ITERATIONS),
             Style::default().fg(ACCENT).bold(),
         );
         f.render_widget(
             Paragraph::new(Line::from(vec![
                 Span::raw(" "),
-                iter_badge,
-                Span::raw("  |  "),
                 key_badge,
+                Span::raw("  |  "),
+                iter_badge,
             ]))
-            .block(titled("Asistente EMA (4 soluciones + 1 rebuscada)")),
+            .block(titled("Asistente EMA")),
             top,
         );
         rest
@@ -57,17 +57,10 @@ pub fn draw_ai(f: &mut Frame, area: Rect, app: &App) {
     }
 
     if app.ai_loading {
-        let lines = vec![
-            Line::from(Span::styled(
-                "EMA está analizando el equipo y preparando 4 soluciones + 1 alternativa rebuscada...",
-                Style::default().fg(WARN).bold(),
-            )),
-            Line::raw(""),
-            Line::from(Span::styled(
-                "Contexto enviado: versión de Windows, arquitectura y últimos fallos del historial (sin datos personales).",
-                Style::default().fg(MUTED),
-            )),
-        ];
+        let lines = vec![Line::from(Span::styled(
+            "Consultando a EMA...",
+            Style::default().fg(WARN).bold(),
+        ))];
         f.render_widget(
             Paragraph::new(lines)
                 .wrap(Wrap { trim: false })
@@ -92,7 +85,7 @@ fn draw_key_editor(f: &mut Frame, area: Rect, app: &App) {
         Span::styled(format!("{masked}_"), Style::default().fg(WARN).bold())
     };
     let lines = vec![
-        Line::raw("Tu clave se guarda localmente en 'gemini.key' y reemplaza cualquier clave integrada en el ejecutable."),
+        Line::raw("Clave local en 'gemini.key'."),
         Line::raw(""),
         Line::from(vec![Span::raw("Clave: "), shown]),
     ];
@@ -134,17 +127,14 @@ fn draw_problem_picker(f: &mut Frame, area: Rect, app: &App) {
     f.render_stateful_widget(list, left, &mut state);
 
     let info = vec![
-        Line::from(Span::styled("Cómo responde EMA:", Style::default().fg(OK).bold())),
-        Line::raw("  • 4 soluciones prácticas (simple a técnica)."),
-        Line::raw("  • 1 solución #5 'rebuscada' para casos difíciles."),
-        Line::raw("  • Hasta 4 iteraciones guiadas por consulta."),
+        Line::raw("Elige un problema o escribe uno propio."),
         Line::raw(""),
         Line::from(Span::styled(
-            "Enter: analizar | F2: cambiar API Key | PgUp/PgDn: scroll.",
+            "Enter: consultar | F2: clave IA",
             Style::default().fg(MUTED),
         )),
     ];
-    render_scrollable_paragraph(f, right, "Formato 4 + 1", info, app.detail_scroll);
+    render_scrollable_paragraph(f, right, "Ayuda", info, app.detail_scroll);
 }
 
 fn draw_custom_input(f: &mut Frame, area: Rect, app: &App) {
@@ -205,10 +195,7 @@ fn draw_answer_and_followup(f: &mut Frame, area: Rect, app: &App) {
             lines.push(Line::from(Span::styled(raw.to_string(), style)));
         }
     }
-    let ans_title = format!(
-        "Respuesta EMA ({}/{}) — W/S o PgUp/PgDn",
-        app.ai_iteration, MAX_ITERATIONS
-    );
+    let ans_title = format!("Respuesta EMA ({}/{})", app.ai_iteration, MAX_ITERATIONS);
     render_scrollable_paragraph(f, ans_area, &ans_title, lines, app.detail_scroll);
 
     if app.ai_iteration >= MAX_ITERATIONS {

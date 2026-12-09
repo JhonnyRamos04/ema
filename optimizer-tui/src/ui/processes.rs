@@ -2,7 +2,6 @@ use super::{
     is_compact_width, render_scrollable_paragraph, split_responsive, ACCENT, BAD, MUTED, OK, WARN,
 };
 use crate::app::{App, ProcessViewMode};
-use crate::modules::gemini::KeySource;
 use crate::modules::processes::{ProcessEntry, RiskLevel, SignatureState};
 use crate::modules::virustotal::{self, VtStatus};
 use ratatui::prelude::*;
@@ -63,21 +62,14 @@ pub fn draw_processes(f: &mut Frame, area: Rect, app: &App) {
     }
 
     if app.proc_loading {
-        let lines = vec![
-            Line::from(Span::styled(
-                "Enumerando procesos activos, firmas digitales y hashes SHA-256...",
-                Style::default().fg(WARN).bold(),
-            )),
-            Line::raw(""),
-            Line::from(Span::styled(
-                "Solo lectura local (sin enviar ejecutables; las consultas a VirusTotal usan únicamente hashes).",
-                Style::default().fg(MUTED),
-            )),
-        ];
+        let lines = vec![Line::from(Span::styled(
+            "Escaneando procesos...",
+            Style::default().fg(WARN).bold(),
+        ))];
         f.render_widget(
             Paragraph::new(lines)
                 .wrap(Wrap { trim: false })
-                .block(titled("Explorador de Procesos")),
+                .block(titled("Procesos")),
             main_area,
         );
         return;
@@ -171,11 +163,10 @@ fn draw_status_bar(f: &mut Frame, area: Rect, app: &App) {
         .filter(|p| p.risk_level() == RiskLevel::Suspicious)
         .count();
 
-    let key_source = virustotal::load_api_key_with_source().map(|(_, s)| s);
-    let key_badge = match key_source {
-        Some(KeySource::Embedded) => Span::styled("VT activo (integrado)", Style::default().fg(OK).bold()),
-        Some(_) => Span::styled("VT activo", Style::default().fg(OK).bold()),
-        None => Span::styled("Sin VT Key (F2)", Style::default().fg(WARN).bold()),
+    let key_badge = if virustotal::load_api_key().is_some() {
+        Span::styled("VT: Activo", Style::default().fg(OK).bold())
+    } else {
+        Span::styled("VT: Sin clave (F2)", Style::default().fg(WARN).bold())
     };
 
     let mut spans = vec![
@@ -223,8 +214,7 @@ fn draw_vt_key_editor(f: &mut Frame, area: Rect, app: &App) {
         Span::styled(format!("{masked}_"), Style::default().fg(WARN).bold())
     };
     let lines = vec![
-        Line::raw("Tu clave se guarda localmente en 'virustotal.key' y reemplaza cualquier clave integrada."),
-        Line::raw("Solo se envían hashes SHA-256 (nunca se suben tus archivos)."),
+        Line::raw("Clave local en 'virustotal.key'."),
         Line::raw(""),
         Line::from(vec![Span::raw("VT API Key: "), shown]),
     ];

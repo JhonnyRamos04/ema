@@ -4,12 +4,12 @@
 
 use crate::modules::gemini::KeySource;
 use crate::utils::audit::now_unix;
+use crate::utils::http;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
-use std::time::Duration;
 
 const KEY_FILE: &str = "virustotal.key";
 const CACHE_FILE: &str = "vt_cache.json";
@@ -248,17 +248,13 @@ pub fn query_hash(api_key: &str, sha256: &str) -> Result<VtReport, VtQueryError>
     let hash = sha256.trim().to_lowercase();
     let url = format!("https://www.virustotal.com/api/v3/files/{hash}");
 
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(8))
-        .timeout_read(Duration::from_secs(15))
-        .build();
-
-    let resp = match agent
-        .get(&url)
-        .set("x-apikey", api_key.trim())
-        .set("Accept", "application/json")
-        .call()
-    {
+    let resp = match http::call_with_proxy_fallback(8, 15, |agent| {
+        agent
+            .get(&url)
+            .set("x-apikey", api_key.trim())
+            .set("Accept", "application/json")
+            .call()
+    }) {
         Ok(r) => r,
         Err(ureq::Error::Status(404, _)) => {
             return Ok(VtReport {
