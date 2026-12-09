@@ -6,6 +6,7 @@
 
 use crate::modules::hardware::{parse_kv_blocks, HealthLevel};
 use crate::utils::registry::system_tool;
+use serde_json::Value;
 use std::process::Command;
 use std::thread;
 
@@ -245,17 +246,246 @@ pub fn parse_wmic_byte_array(raw: &str) -> Vec<u8> {
         .collect()
 }
 
+/// Decodes command stdout that may be UTF-8, UTF-16LE (with or without BOM), or lossy ANSI.
+pub fn decode_cmd_output(bytes: &[u8]) -> String {
+    if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
+        let u16s: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16_lossy(&u16s);
+    }
+    // Heuristic: NUL bytes in odd positions indicate UTF-16LE without BOM (common with wmic).
+    let sample_len = bytes.len().min(64);
+    let odd_nuls = bytes[..sample_len]
+        .iter()
+        .skip(1)
+        .step_by(2)
+        .filter(|&&b| b == 0)
+        .count();
+    if sample_len >= 4 && odd_nuls * 4 >= sample_len {
+        let u16s: Vec<u16> = bytes
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16_lossy(&u16s);
+    }
+    String::from_utf8_lossy(bytes).to_string()
+}
+
 fn run_wmic(args: &[&str]) -> String {
     Command::new(system_tool("wmic.exe"))
         .args(args)
         .output()
         .ok()
         .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+        .map(|o| decode_cmd_output(&o.stdout))
         .unwrap_or_default()
 }
 
-fn probe_physical_disks() -> Vec<PhysicalDisk> {
+fn run_powershell(script: &str) -> Option<String> {
+    let ps_path = system_tool(r"WindowsPowerShell\v1.0\powershell.exe");
+    let full_script = format!(
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $ProgressPreference = 'SilentlyContinue'; {script}"
+    );
+    let out = Command::new(&ps_path)
+        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &full_script])
+        .output()
+        .or_else(|_| {
+            Command::new("powershell.exe")
+                .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &full_script])
+                .output()
+        })
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = decode_cmd_output(&out.stdout).trim().to_string();
+    if text.is_empty() {
+        None
+    } else {
+        Some(text)
+    }
+}
+
+/// Parses JSON produced by `Get-PhysicalDisk` + `Get-StorageReliabilityCounter` (Win10/11, HDD/SSD/M.2 NVMe).
+pub fn parse_ps_physical_disks_json(json_text: &str) -> Vec<PhysicalDisk> {
+    let Ok(val) = serde_json::from_str::<Value>(json_text.trim()) else {
+        return Vec::new();
+    };
+    let rows: Vec<&Value> = match &val {
+        Value::Array(arr) => arr.iter().collect(),
+        Value::Object(_) => vec![&val],
+        _ => return Vec::new(),
+    };
+
+    let mut disks = Vec::new();
+    for row in rows {
+        let model = row["Model"].as_str().unwrap_or("").trim().to_string();
+        if model.is_empty() {
+            continue;
+        }
+        let bus = row["Interface"].as_str().unwrap_or("").trim();
+        let media = row["MediaType"].as_str().unwrap_or("").trim();
+        let interface = match (bus.is_empty(), media.is_empty() || media.eq_ignore_ascii_case("Unspecified")) {
+            (false, false) => format!("{bus} ({media})"),
+            (false, true) => bus.to_string(),
+            (true, false) => media.to_string(),
+            (true, true) => "SATA/NVMe".into(),
+        };
+        let size_bytes = row["Size"].as_u64().unwrap_or(0);
+        let raw_status = row["Status"].as_str().unwrap_or("OK").trim();
+        let status = if raw_status.eq_ignore_ascii_case("Healthy") || raw_status.is_empty() {
+            "OK".to_string()
+        } else {
+            raw_status.to_string()
+        };
+        let predict_failure = raw_status.eq_ignore_ascii_case("Unhealthy");
+        let serial = row["Serial"].as_str().unwrap_or("").trim().to_string();
+
+        let temp = row["Temp"]
+            .as_i64()
+            .filter(|&v| (1..=120).contains(&v))
+            .map(|v| v as u8);
+        let hours = row["Hours"].as_i64().filter(|&v| v >= 0).map(|v| v as u64);
+        let wear = row["Wear"].as_i64().filter(|&v| (0..=100).contains(&v));
+        let ssd_life_pct = wear.map(|w| 100u8.saturating_sub(w as u8));
+        let read_err = row["ReadErr"].as_i64().filter(|&v| v >= 0).map(|v| v as u64);
+        let write_err = row["WriteErr"].as_i64().filter(|&v| v >= 0).map(|v| v as u64);
+        let uncorr = match (read_err, write_err) {
+            (Some(r), Some(w)) => Some(r.saturating_add(w)),
+            (Some(r), None) => Some(r),
+            (None, Some(w)) => Some(w),
+            (None, None) => None,
+        };
+
+        let available = temp.is_some() || hours.is_some() || ssd_life_pct.is_some() || uncorr.is_some();
+        let smart = SmartMetrics {
+            available,
+            temperature_c: temp,
+            power_on_hours: hours,
+            power_cycles: None,
+            reallocated_sectors: None,
+            pending_sectors: None,
+            uncorrectable_sectors: uncorr,
+            ssd_life_pct,
+        };
+
+        let (health, verdict) = evaluate_disk_health(&status, predict_failure, &smart);
+        disks.push(PhysicalDisk {
+            model,
+            interface,
+            size_gb: size_bytes / 1_000_000_000,
+            status,
+            serial,
+            predict_failure,
+            smart,
+            health,
+            verdict,
+        });
+    }
+    disks
+}
+
+/// Parses JSON produced by `Get-CimInstance Win32_LogicalDisk` / `Get-WmiObject`.
+pub fn parse_ps_partitions_json(json_text: &str) -> Vec<LogicalPartition> {
+    let Ok(val) = serde_json::from_str::<Value>(json_text.trim()) else {
+        return Vec::new();
+    };
+    let rows: Vec<&Value> = match &val {
+        Value::Array(arr) => arr.iter().collect(),
+        Value::Object(_) => vec![&val],
+        _ => return Vec::new(),
+    };
+
+    let mut parts = Vec::new();
+    for row in rows {
+        let drive = row["DeviceID"].as_str().unwrap_or("").trim().to_string();
+        let size = row["Size"].as_u64().unwrap_or(0);
+        if drive.is_empty() || size == 0 {
+            continue;
+        }
+        let free = row["FreeSpace"].as_u64().unwrap_or(0);
+        let label = row["VolumeName"].as_str().unwrap_or("").trim();
+        let fs = row["FileSystem"].as_str().unwrap_or("").trim();
+        let used = size.saturating_sub(free);
+        let used_pct = ((used * 100) / size) as u32;
+
+        parts.push(LogicalPartition {
+            drive,
+            label: if label.is_empty() { "Sin etiqueta".into() } else { label.to_string() },
+            fs: if fs.is_empty() { "NTFS".into() } else { fs.to_string() },
+            total_gb: size as f64 / 1_073_741_824.0,
+            free_gb: free as f64 / 1_073_741_824.0,
+            used_pct,
+        });
+    }
+    parts
+}
+
+fn probe_physical_disks_powershell() -> Vec<PhysicalDisk> {
+    let script = r#"
+$ErrorActionPreference = 'SilentlyContinue'
+$out = @(Get-PhysicalDisk | ForEach-Object {
+  $rc = $_ | Get-StorageReliabilityCounter
+  [PSCustomObject]@{
+    Model = [string]$_.FriendlyName
+    Interface = [string]$_.BusType
+    MediaType = [string]$_.MediaType
+    Size = [uint64]$_.Size
+    Status = [string]$_.HealthStatus
+    Serial = [string]$_.SerialNumber
+    Temp = if ($rc -and $null -ne $rc.Temperature) { [int]$rc.Temperature } else { -1 }
+    Hours = if ($rc -and $null -ne $rc.PowerOnHours) { [int64]$rc.PowerOnHours } else { -1 }
+    Wear = if ($rc -and $null -ne $rc.Wear) { [int]$rc.Wear } else { -1 }
+    ReadErr = if ($rc -and $null -ne $rc.ReadErrorsTotal) { [int64]$rc.ReadErrorsTotal } else { -1 }
+    WriteErr = if ($rc -and $null -ne $rc.WriteErrorsTotal) { [int64]$rc.WriteErrorsTotal } else { -1 }
+  }
+})
+if ($out.Count -gt 0) { $out | ConvertTo-Json -Compress }
+"#;
+    if let Some(json) = run_powershell(script) {
+        let parsed = parse_ps_physical_disks_json(&json);
+        if !parsed.is_empty() {
+            return parsed;
+        }
+    }
+
+    // Secondary PowerShell fallback: Win32_DiskDrive via CIM (works even if Storage module is absent)
+    let cim_script = r#"
+$ErrorActionPreference = 'SilentlyContinue'
+$out = @(Get-CimInstance Win32_DiskDrive | ForEach-Object {
+  [PSCustomObject]@{
+    Model = [string]$_.Model
+    Interface = [string]$_.InterfaceType
+    MediaType = ''
+    Size = [uint64]$_.Size
+    Status = [string]$_.Status
+    Serial = [string]$_.SerialNumber
+    Temp = -1; Hours = -1; Wear = -1; ReadErr = -1; WriteErr = -1
+  }
+})
+if ($out.Count -gt 0) { $out | ConvertTo-Json -Compress }
+"#;
+    if let Some(json) = run_powershell(cim_script) {
+        let parsed = parse_ps_physical_disks_json(&json);
+        if !parsed.is_empty() {
+            return parsed;
+        }
+    }
+
+    Vec::new()
+}
+
+pub fn probe_physical_disks() -> Vec<PhysicalDisk> {
+    // 1. Primary on Win10/11: Storage CIM (`Get-PhysicalDisk` + `Get-StorageReliabilityCounter`)
+    //    Detects HDD, SATA SSD, and M.2 NVMe + real NVMe temperature/wear/hours without needing wmic.exe.
+    let ps_disks = probe_physical_disks_powershell();
+    if !ps_disks.is_empty() {
+        return ps_disks;
+    }
+
+    // 2. Legacy fallback (Windows 7 SP1): WMIC + ATA SMART WMI tables
     let drives_out = run_wmic(&[
         "diskdrive",
         "get",
@@ -340,7 +570,28 @@ fn probe_physical_disks() -> Vec<PhysicalDisk> {
 }
 
 fn probe_partitions() -> Vec<LogicalPartition> {
-    // DriveType=3 -> Local fixed disks
+    // 1. Primary on Win10/11: CIM Win32_LogicalDisk (works even without wmic.exe)
+    let ps_script = r#"
+$ErrorActionPreference = 'SilentlyContinue'
+$out = @(Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' | ForEach-Object {
+  [PSCustomObject]@{
+    DeviceID = [string]$_.DeviceID
+    VolumeName = [string]$_.VolumeName
+    FileSystem = [string]$_.FileSystem
+    Size = [uint64]$_.Size
+    FreeSpace = [uint64]$_.FreeSpace
+  }
+})
+if ($out.Count -gt 0) { $out | ConvertTo-Json -Compress }
+"#;
+    if let Some(json) = run_powershell(ps_script) {
+        let parsed = parse_ps_partitions_json(&json);
+        if !parsed.is_empty() {
+            return parsed;
+        }
+    }
+
+    // 2. Legacy fallback (Windows 7 SP1): WMIC DriveType=3 -> Local fixed disks
     let out = run_wmic(&[
         "logicaldisk",
         "where",
@@ -491,5 +742,34 @@ mod tests {
     fn parses_wmic_byte_array_format() {
         let parsed = parse_wmic_byte_array("{16, 0, 5, 51, 255}");
         assert_eq!(parsed, vec![16, 0, 5, 51, 255]);
+    }
+
+    #[test]
+    fn parses_powershell_nvme_and_hdd_json_single_and_array() {
+        let single_nvme = r#"{"Model":"Samsung SSD 980 500GB","Interface":"NVMe","MediaType":"SSD","Size":500107862016,"Status":"Healthy","Serial":"S64DNF0R12345","Temp":42,"Hours":1250,"Wear":6,"ReadErr":0,"WriteErr":0}"#;
+        let disks = parse_ps_physical_disks_json(single_nvme);
+        assert_eq!(disks.len(), 1);
+        assert_eq!(disks[0].interface, "NVMe (SSD)");
+        assert_eq!(disks[0].size_gb, 500);
+        assert_eq!(disks[0].status, "OK");
+        assert_eq!(disks[0].health, HealthLevel::Ok);
+        assert_eq!(disks[0].smart.temperature_c, Some(42));
+        assert_eq!(disks[0].smart.power_on_hours, Some(1250));
+        assert_eq!(disks[0].smart.ssd_life_pct, Some(94));
+
+        let parts_json = r#"[{"DeviceID":"C:","VolumeName":"Windows","FileSystem":"NTFS","Size":500107862016,"FreeSpace":100000000000}]"#;
+        let parts = parse_ps_partitions_json(parts_json);
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0].drive, "C:");
+        assert_eq!(parts[0].used_pct, 80);
+    }
+
+    #[test]
+    fn decodes_utf16le_and_utf8_outputs() {
+        assert_eq!(decode_cmd_output(b"Model=NVMe"), "Model=NVMe");
+        let utf16_bom = [0xFF, 0xFE, b'O', 0, b'K', 0];
+        assert_eq!(decode_cmd_output(&utf16_bom), "OK");
+        let utf16_nobom = [b'C', 0, b':', 0, b'=', 0, b'1', 0];
+        assert_eq!(decode_cmd_output(&utf16_nobom), "C:=1");
     }
 }

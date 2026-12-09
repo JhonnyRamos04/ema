@@ -325,61 +325,17 @@ fn probe_ram() -> (u64, u64) {
 }
 
 fn probe_disks() -> Vec<DiskHealth> {
-    let out = run_wmic(&[
-        "diskdrive",
-        "get",
-        "Model,Size,Status,SerialNumber",
-        "/format:list",
-    ]);
-    let smart_out = run_wmic(&[
-        "/namespace:\\\\root\\wmi",
-        "path",
-        "MSStorageDriver_FailurePredictStatus",
-        "get",
-        "PredictFailure",
-        "/format:list",
-    ]);
-    let smart_flags: Vec<bool> = parse_kv_blocks(&smart_out)
+    let detected = crate::modules::disks::probe_physical_disks();
+    detected
         .into_iter()
-        .map(|block| {
-            block
-                .into_iter()
-                .find(|(k, _)| k == "PredictFailure")
-                .map(|(_, v)| v.eq_ignore_ascii_case("true"))
-                .unwrap_or(false)
+        .map(|d| DiskHealth {
+            model: d.model,
+            size_gb: d.size_gb,
+            status: d.status,
+            smart_predict_fail: d.predict_failure || d.health == HealthLevel::Critical,
+            serial: d.serial,
         })
-        .collect();
-
-    let mut disks = Vec::new();
-    for (i, block) in parse_kv_blocks(&out).into_iter().enumerate() {
-        let mut model = String::new();
-        let mut size_bytes = 0u64;
-        let mut status = "OK".to_string();
-        let mut serial = String::new();
-        for (k, v) in block {
-            match k.as_str() {
-                "Model" => model = v,
-                "Size" => size_bytes = v.parse().unwrap_or(0),
-                "Status" => {
-                    if !v.is_empty() {
-                        status = v;
-                    }
-                }
-                "SerialNumber" => serial = v,
-                _ => {}
-            }
-        }
-        if !model.is_empty() {
-            disks.push(DiskHealth {
-                model,
-                size_gb: size_bytes / 1_000_000_000,
-                status,
-                smart_predict_fail: smart_flags.get(i).copied().unwrap_or(false),
-                serial,
-            });
-        }
-    }
-    disks
+        .collect()
 }
 
 fn probe_event_logs() -> Vec<EventAlert> {
