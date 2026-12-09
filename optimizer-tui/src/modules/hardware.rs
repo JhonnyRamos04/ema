@@ -4,8 +4,7 @@
 //! native Windows tools (`wmic.exe`, `wevtutil.exe`) so it finishes in < 5s on
 //! Windows 7 SP1, Windows 10, and Windows 11 (32 & 64 bits) with zero PowerShell.
 
-use crate::utils::registry::system_tool;
-use std::process::Command;
+use crate::utils::registry::{hidden_command, system_tool};
 use std::thread;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -276,12 +275,12 @@ fn simulated_report() -> DiagnosticReport {
 }
 
 fn run_wmic(args: &[&str]) -> String {
-    Command::new(system_tool("wmic.exe"))
+    hidden_command(system_tool("wmic.exe"))
         .args(args)
         .output()
         .ok()
         .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+        .map(|o| crate::modules::disks::decode_cmd_output(&o.stdout))
         .unwrap_or_default()
 }
 
@@ -343,7 +342,7 @@ fn probe_event_logs() -> Vec<EventAlert> {
     // 48 hours = 172,800,000 ms. Level=1 (Critical) or Level=2 (Error).
     let query = "*[System[(Level=1 or Level=2) and TimeCreated[timediff(@SystemTime) <= 172800000]]]";
     for log_name in ["System", "Application"] {
-        let output = Command::new(system_tool("wevtutil.exe"))
+        let output = hidden_command(system_tool("wevtutil.exe"))
             .args(["qe", log_name, "/c:6", "/rd:true", "/f:text", "/q", query])
             .output()
             .ok();

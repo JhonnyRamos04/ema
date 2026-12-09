@@ -5,9 +5,8 @@
 //! with zero external tools, working across Windows 7 SP1, 10, and 11 (32 & 64 bits).
 
 use crate::modules::hardware::{parse_kv_blocks, HealthLevel};
-use crate::utils::registry::system_tool;
+use crate::utils::registry::{hidden_command, system_tool};
 use serde_json::Value;
-use std::process::Command;
 use std::thread;
 
 #[derive(Debug, Clone, Default)]
@@ -274,7 +273,7 @@ pub fn decode_cmd_output(bytes: &[u8]) -> String {
 }
 
 fn run_wmic(args: &[&str]) -> String {
-    Command::new(system_tool("wmic.exe"))
+    hidden_command(system_tool("wmic.exe"))
         .args(args)
         .output()
         .ok()
@@ -286,14 +285,14 @@ fn run_wmic(args: &[&str]) -> String {
 fn run_powershell(script: &str) -> Option<String> {
     let ps_path = system_tool(r"WindowsPowerShell\v1.0\powershell.exe");
     let full_script = format!(
-        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $ProgressPreference = 'SilentlyContinue'; {script}"
+        "$OutputEncoding = [System.Text.Encoding]::UTF8; $ProgressPreference = 'SilentlyContinue'; {script}"
     );
-    let out = Command::new(&ps_path)
-        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &full_script])
+    let out = hidden_command(&ps_path)
+        .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-Command", &full_script])
         .output()
         .or_else(|_| {
-            Command::new("powershell.exe")
-                .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &full_script])
+            hidden_command("powershell.exe")
+                .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-Command", &full_script])
                 .output()
         })
         .ok()?;

@@ -1,5 +1,23 @@
+use std::ffi::OsStr;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Stdio};
+
+/// Windows process creation flag: runs a console child without attaching to or mutating the TUI console.
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Creates a `Command` detached from the parent TUI console (`CREATE_NO_WINDOW` on Windows,
+/// null stdin) so child tools like `powershell.exe` or `wmic.exe` never corrupt Ratatui's screen.
+pub fn hidden_command<S: AsRef<OsStr>>(program: S) -> Command {
+    let mut cmd = Command::new(program);
+    cmd.stdin(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
 
 /// Returns true when a 32-bit binary is running on 64-bit Windows (WOW64).
 pub fn is_wow64() -> bool {
