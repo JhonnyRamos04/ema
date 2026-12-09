@@ -2,3 +2,5 @@
 optimizer_audit_*.json
 optimizer_history.jsonl
 gemini.key
+virustotal.key
+vt_cache.json

@@ -8,17 +8,18 @@ use ratatui::widgets::{Block, Borders, List, ListItem, ListState};
 /// Top-level menu: choose between PC Optimization and Universal Printer Bridge.
 pub fn draw_main_menu(f: &mut Frame, area: Rect, app: &App) {
     let [left, right] = split_responsive(area, 48, 58);
-    let tight = left.height < 22;
+    let tight = left.height < 27;
 
     let menu_entries = [
         ("1. Optimizar esta PC", "Acelera Windows y quita telemetría."),
         ("2. Apps de inicio", "Activa o desactiva programas al arrancar."),
         ("3. Auto Diag + Fallas", "CPU, RAM y errores recientes (48h)."),
         ("4. Salud de Discos (SMART)", "Temperatura, sectores dañados y espacio."),
-        ("5. Conectar Impresora de Red", "Arregla 0x0000011b y conecta Win7 <-> Win10."),
-        ("6. Asistente IA (EMA)", "4 soluciones + 1 rebuscada (máx. 4 turnos)."),
-        ("7. Historial de cambios", "Ver qué se aplicó y resultados previos."),
-        ("8. Módulo CORPOSALUD", "Checklist y auto-config Oracle/Centura/SMB."),
+        ("5. Explorador de Procesos (VT)", "Árbol de procesos, hashes y VirusTotal."),
+        ("6. Conectar Impresora de Red", "Arregla 0x0000011b y conecta Win7 <-> Win10."),
+        ("7. Asistente IA (EMA)", "4 soluciones + 1 rebuscada (máx. 4 turnos)."),
+        ("8. Historial de cambios", "Ver qué se aplicó y resultados previos."),
+        ("9. Módulo CORPOSALUD", "Checklist y auto-config Oracle/Centura/SMB."),
     ];
 
     let items: Vec<ListItem> = menu_entries
@@ -104,6 +105,16 @@ pub fn draw_main_menu(f: &mut Frame, area: Rect, app: &App) {
         }
         4 => {
             lines.push(Line::from(Span::styled(
+                "Explorador de Procesos + VirusTotal",
+                Style::default().fg(OK).bold(),
+            )));
+            lines.push(Line::raw(""));
+            lines.push(Line::raw("  + Árbol padre/hijo, firmas digitales y alertas locales."));
+            lines.push(Line::raw("  + Escaneo automático en paralelo (y tecla A para escanear TODOS)."));
+            lines.push(Line::raw("  + Terminación segura (K) y análisis con EMA IA (G)."));
+        }
+        5 => {
+            lines.push(Line::from(Span::styled(
                 "Puente Universal de Impresoras",
                 Style::default().fg(OK).bold(),
             )));
@@ -112,7 +123,7 @@ pub fn draw_main_menu(f: &mut Frame, area: Rect, app: &App) {
             lines.push(Line::raw("  + Conecta clientes Win7 a servidores 32 o 64 bits."));
             lines.push(Line::raw("  + Puerto Local anti-errores y TCP/IP directo."));
         }
-        5 => {
+        6 => {
             lines.push(Line::from(Span::styled(
                 "Asistente Técnico EMA (Gemini + Offline)",
                 Style::default().fg(OK).bold(),
@@ -122,7 +133,7 @@ pub fn draw_main_menu(f: &mut Frame, area: Rect, app: &App) {
             lines.push(Line::raw("  + 4 soluciones prácticas + 1 solución rebuscada."));
             lines.push(Line::raw("  + Especializado en Win 7, 10 y 11 (con base offline)."));
         }
-        6 => {
+        7 => {
             lines.push(Line::from(Span::styled(
                 "Historial de operaciones",
                 Style::default().fg(OK).bold(),

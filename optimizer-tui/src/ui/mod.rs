@@ -6,6 +6,7 @@ pub mod disks;
 pub mod history;
 pub mod optimizer;
 pub mod printers;
+pub mod processes;
 pub mod startup;
 
 use crate::app::{App, Screen};
@@ -138,6 +139,7 @@ pub fn draw(f: &mut Frame, app: &App) {
         Screen::Startup => startup::draw_startup(f, body, app),
         Screen::Diagnostics => diagnostics::draw_diagnostics(f, body, app),
         Screen::Disks => disks::draw_disks(f, body, app),
+        Screen::Processes => processes::draw_processes(f, body, app),
         Screen::History => history::draw_history(f, body, app),
         Screen::AiAssistant => ai_assistant::draw_ai(f, body, app),
         Screen::PrinterMode => printers::draw_mode_select(f, body, app),
@@ -208,6 +210,17 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
             Screen::Startup => vec![(nav, "mover"), (space, "activar"), ("Enter", "aplicar"), ("Esc", "menú")],
             Screen::Diagnostics => vec![(nav, "scroll"), ("G", "IA"), ("R", "re-escanear"), ("Esc", "menú")],
             Screen::Disks => vec![(nav, "disco"), (scroll, "SMART"), ("G", "IA"), ("R", "re-escanear"), ("Esc", "menú")],
+            Screen::Processes => {
+                if app.proc_vt_editing_key {
+                    vec![("Enter", "guardar"), ("Esc", "cancelar")]
+                } else if app.proc_confirm_kill.is_some() {
+                    vec![("Enter/S", "CONFIRMAR"), ("Esc/N", "cancelar")]
+                } else if compact {
+                    vec![("↑↓", "mov"), ("A", "todos"), ("S", "auto/pausa"), ("K", "matar"), ("F", "filtro"), ("Esc", "menú")]
+                } else {
+                    vec![("↑↓", "mover"), ("A", "todos (4x)"), ("S", "auto/pausa"), ("V", "uno"), ("K", "terminar"), ("F", "filtro"), ("T", "vista"), ("G", "IA"), ("F2", "Key"), ("Esc", "menú")]
+                }
+            }
             Screen::History => vec![(nav, "registro"), (scroll, "detalle"), ("Esc", "menú")],
             Screen::AiAssistant => {
                 if app.ai_editing_key {
@@ -302,7 +315,8 @@ mod tests {
 
         let menu_frame = render_to_string(&app, 80, 24);
         assert!(menu_frame.contains("1. Optimizar esta PC"));
-        assert!(menu_frame.contains("7. Historial de cambios"));
+        assert!(menu_frame.contains("5. Explorador de Procesos (VT)"));
+        assert!(menu_frame.contains("8. Historial de cambios"));
 
         app.screen = Screen::AiAssistant;
         app.ai_stage = AiStage::ShowAnswer;
@@ -325,5 +339,33 @@ mod tests {
         let corpo_frame = render_to_string(&app, 80, 24);
         assert!(corpo_frame.contains("Checklist CORPOSALUD"));
         assert!(corpo_frame.contains("NLS_LANG"));
+    }
+
+    #[test]
+    fn windowed_80x24_processes_screen_renders_list_kill_confirm_and_key_editor() {
+        let os = os_detect::detect_os(WindowsVersion::from_cli_arg("win10"));
+        let mut app = App::new(os, true, true);
+        app.processes = crate::modules::processes::collect_processes(true);
+        app.screen = Screen::Processes;
+
+        let frame = render_to_string(&app, 80, 24);
+        assert!(frame.contains("Explorador de Procesos + VirusTotal"));
+        assert!(frame.contains("[ALERTA]"));
+
+        // Find non-critical fake svchost and verify kill confirmation renders cleanly
+        let visible = app.visible_process_indices();
+        let fake_pos = visible
+            .iter()
+            .position(|&i| !app.processes[i].is_critical_system && app.processes[i].name == "svchost.exe")
+            .unwrap();
+        app.proc_cursor = fake_pos;
+        app.proc_confirm_kill = Some(app.processes[visible[fake_pos]].pid);
+        let confirm_frame = render_to_string(&app, 80, 24);
+        assert!(confirm_frame.contains("CONFIRMAR TERMINACIÓN DE PROCESO"));
+
+        app.proc_confirm_kill = None;
+        app.proc_vt_editing_key = true;
+        let key_frame = render_to_string(&app, 80, 24);
+        assert!(key_frame.contains("Configurar VT_API_KEY"));
     }
 }

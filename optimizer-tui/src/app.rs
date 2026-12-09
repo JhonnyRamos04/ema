@@ -6,21 +6,88 @@ use crate::modules::gemini::{
 use crate::modules::hardware::{self, DiagnosticReport};
 use crate::modules::network_printers::{self, PrinterConfig, PrinterMode, PrinterStep};
 use crate::modules::os_detect::OsInfo;
+use crate::modules::processes::{self, ProcessEntry, RiskLevel};
 use crate::modules::startup::{self, StartupApp};
 use crate::modules::tweaks::{self, Profile, Tweak};
+use crate::modules::virustotal::{
+    self, VtQueryError, VtReport, VtStatus, VT_RATE_LIMIT_COOLDOWN_SECS,
+};
 use crate::utils::audit::{
     load_history, now_unix, short_time_now, write_audit_report, AuditReport, AuditStepEntry,
 };
 use crate::utils::rollback;
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
+use std::cmp::Reverse;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::Duration;
+
+const VT_PARALLEL_WORKERS: usize = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AiStage {
     PickProblem,
     TypeCustom,
     ShowAnswer,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProcessFilter {
+    All,
+    SmartTargets,
+    ThreatsOnly,
+}
+
+impl ProcessFilter {
+    pub fn label(&self) -> &'static str {
+        match self {
+            ProcessFilter::All => "Todos",
+            ProcessFilter::SmartTargets => "Sin firma / Alertas",
+            ProcessFilter::ThreatsOnly => "Sospechosos / Peligro",
+        }
+    }
+
+    pub fn next(&self) -> Self {
+        match self {
+            ProcessFilter::All => ProcessFilter::SmartTargets,
+            ProcessFilter::SmartTargets => ProcessFilter::ThreatsOnly,
+            ProcessFilter::ThreatsOnly => ProcessFilter::All,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProcessViewMode {
+    Tree,
+    RiskList,
+}
+
+impl ProcessViewMode {
+    pub fn label(&self) -> &'static str {
+        match self {
+            ProcessViewMode::Tree => "Árbol",
+            ProcessViewMode::RiskList => "Lista por riesgo",
+        }
+    }
+
+    pub fn toggle(&self) -> Self {
+        match self {
+            ProcessViewMode::Tree => ProcessViewMode::RiskList,
+            ProcessViewMode::RiskList => ProcessViewMode::Tree,
+        }
+    }
+}
+
+pub enum VtScanMsg {
+    Status(String),
+    Queued(String),
+    Checking(String),
+    HashComputed { exe_path_key: String, sha256: String },
+    Result { exe_path_key: String, sha256: String, status: VtStatus },
+    Finished { checked: usize, threats: usize, from_cache: usize, note: Option<String> },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,6 +101,7 @@ pub enum Screen {
     Startup,
     Diagnostics,
     Disks,
+    Processes,
     History,
     AiAssistant,
     PrinterMode,
@@ -232,6 +300,16 @@ pub struct App {
     pub disks_loading: bool,
     pub disk_report: Option<DiskReport>,
     pub disk_cursor: usize,
+    pub proc_loading: bool,
+    pub processes: Vec<ProcessEntry>,
+    pub proc_cursor: usize,
+    pub proc_filter: ProcessFilter,
+    pub proc_view: ProcessViewMode,
+    pub proc_vt_running: bool,
+    pub proc_vt_status: Option<String>,
+    pub proc_vt_editing_key: bool,
+    pub proc_vt_key_input: String,
+    pub proc_confirm_kill: Option<u32>,
     pub history: Vec<AuditReport>,
     pub history_cursor: usize,
     pub ai_stage: AiStage,
@@ -259,6 +337,9 @@ pub struct App {
     diag_rx: Option<Receiver<DiagnosticReport>>,
     disks_rx: Option<Receiver<DiskReport>>,
     corpo_rx: Option<Receiver<CorpoWorkerMsg>>,
+    proc_rx: Option<Receiver<Vec<ProcessEntry>>>,
+    vt_rx: Option<Receiver<VtScanMsg>>,
+    vt_cancel: Option<Arc<AtomicBool>>,
 }
 
 impl App {
@@ -284,6 +365,16 @@ impl App {
             disks_loading: false,
             disk_report: None,
             disk_cursor: 0,
+            proc_loading: false,
+            processes: Vec::new(),
+            proc_cursor: 0,
+            proc_filter: ProcessFilter::All,
+            proc_view: ProcessViewMode::Tree,
+            proc_vt_running: false,
+            proc_vt_status: None,
+            proc_vt_editing_key: false,
+            proc_vt_key_input: String::new(),
+            proc_confirm_kill: None,
             history: Vec::new(),
             history_cursor: 0,
             ai_stage: AiStage::PickProblem,
@@ -311,7 +402,51 @@ impl App {
             diag_rx: None,
             disks_rx: None,
             corpo_rx: None,
+            proc_rx: None,
+            vt_rx: None,
+            vt_cancel: None,
         }
+    }
+
+    pub fn visible_process_indices(&self) -> Vec<usize> {
+        let mut indices: Vec<usize> = self
+            .processes
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| match self.proc_filter {
+                ProcessFilter::All => true,
+                ProcessFilter::SmartTargets => {
+                    p.should_smart_scan()
+                        || matches!(
+                            p.risk_level(),
+                            RiskLevel::Malicious | RiskLevel::Suspicious | RiskLevel::Unknown
+                        )
+                }
+                ProcessFilter::ThreatsOnly => matches!(
+                    p.risk_level(),
+                    RiskLevel::Malicious | RiskLevel::Suspicious | RiskLevel::Unknown
+                ),
+            })
+            .map(|(i, _)| i)
+            .collect();
+
+        if self.proc_view == ProcessViewMode::RiskList {
+            indices.sort_by_key(|&i| {
+                let p = &self.processes[i];
+                (p.risk_level().severity_rank(), Reverse(p.ram_mb), p.pid)
+            });
+        }
+
+        indices
+    }
+
+    pub fn selected_process(&self) -> Option<&ProcessEntry> {
+        let visible = self.visible_process_indices();
+        if visible.is_empty() {
+            return None;
+        }
+        let idx = visible[self.proc_cursor.min(visible.len() - 1)];
+        self.processes.get(idx)
     }
 
     pub fn profile(&self) -> Profile {
@@ -357,6 +492,7 @@ impl App {
 
         // Global detail-pane scroll keys (ignored while typing free text).
         let typing = self.ai_editing_key
+            || self.proc_vt_editing_key
             || (self.screen == Screen::AiAssistant && self.ai_stage == AiStage::TypeCustom)
             || self.screen == Screen::PrinterForm;
         if !typing {
@@ -397,6 +533,7 @@ impl App {
             Screen::Startup => self.on_key_startup(key.code),
             Screen::Diagnostics => self.on_key_diagnostics(key.code),
             Screen::Disks => self.on_key_disks(key.code),
+            Screen::Processes => self.on_key_processes(key.code),
             Screen::History => self.on_key_history(key.code),
             Screen::AiAssistant => self.on_key_ai(key.code),
             Screen::PrinterMode => self.on_key_printer_mode(key.code),
@@ -411,7 +548,7 @@ impl App {
     }
 
     fn on_key_main_menu(&mut self, code: KeyCode) {
-        const ITEMS: usize = 8;
+        const ITEMS: usize = 9;
         match code {
             KeyCode::Up | KeyCode::Char('k') => self.menu_index = (self.menu_index + ITEMS - 1) % ITEMS,
             KeyCode::Down | KeyCode::Char('j') => self.menu_index = (self.menu_index + 1) % ITEMS,
@@ -423,6 +560,7 @@ impl App {
             KeyCode::Char('6') => self.menu_index = 5,
             KeyCode::Char('7') => self.menu_index = 6,
             KeyCode::Char('8') => self.menu_index = 7,
+            KeyCode::Char('9') => self.menu_index = 8,
             KeyCode::Enter => match self.menu_index {
                 0 => self.screen = Screen::Home,
                 1 => {
@@ -438,13 +576,17 @@ impl App {
                     self.screen = Screen::Disks;
                     self.start_disks_scan();
                 }
-                4 => self.screen = Screen::PrinterMode,
-                5 => {
+                4 => {
+                    self.screen = Screen::Processes;
+                    self.start_processes_scan();
+                }
+                5 => self.screen = Screen::PrinterMode,
+                6 => {
                     self.history = load_history();
                     self.ai_editing_key = false;
                     self.screen = Screen::AiAssistant;
                 }
-                6 => {
+                7 => {
                     self.history = load_history();
                     self.history_cursor = 0;
                     self.screen = Screen::History;
@@ -694,6 +836,689 @@ impl App {
                 }
             }
             KeyCode::Esc | KeyCode::Char('q') => self.screen = Screen::MainMenu,
+            _ => {}
+        }
+    }
+
+    fn start_processes_scan(&mut self) {
+        self.proc_loading = true;
+        self.proc_cursor = 0;
+        self.proc_confirm_kill = None;
+        self.proc_vt_editing_key = false;
+        self.proc_vt_status = None;
+        let dry_run = self.dry_run;
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let list = processes::collect_processes(dry_run);
+            let _ = tx.send(list);
+        });
+        self.proc_rx = Some(rx);
+    }
+
+    fn cancel_vt_scan(&mut self) {
+        if let Some(flag) = self.vt_cancel.take() {
+            flag.store(true, Ordering::Relaxed);
+        }
+        self.proc_vt_running = false;
+        self.vt_rx = None;
+        for p in &mut self.processes {
+            if matches!(p.vt, VtStatus::Queued | VtStatus::Checking) {
+                p.vt = VtStatus::NotChecked;
+            }
+        }
+    }
+
+    fn start_vt_scan_single(&mut self) {
+        if self.proc_vt_running {
+            self.notice = Some("Ya hay un escaneo de VirusTotal en curso (presiona S para pausar).".into());
+            return;
+        }
+        let Some(entry) = self.selected_process().cloned() else {
+            return;
+        };
+        let Some(exe_path) = entry.exe_path.clone() else {
+            self.notice = Some("Proceso protegido del sistema: no tiene binario accesible para analizar.".into());
+            return;
+        };
+
+        let exe_path_key = exe_path.to_lowercase();
+        for p in &mut self.processes {
+            if p.exe_path.as_deref().map(str::to_lowercase).as_deref() == Some(exe_path_key.as_str()) {
+                p.vt = VtStatus::Checking;
+            }
+        }
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.vt_cancel = Some(cancel);
+        self.proc_vt_running = true;
+        self.proc_vt_status = Some(format!("Consultando '{}' en VirusTotal...", entry.name));
+
+        let dry_run = self.dry_run;
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let mut cache = virustotal::load_cache();
+            let now = now_unix();
+            let sha = match entry.sha256 {
+                Some(h) => h,
+                None => match processes::compute_file_hash(&exe_path) {
+                    Ok(h) => {
+                        let _ = tx.send(VtScanMsg::HashComputed {
+                            exe_path_key: exe_path_key.clone(),
+                            sha256: h.clone(),
+                        });
+                        h
+                    }
+                    Err(e) => {
+                        let _ = tx.send(VtScanMsg::Result {
+                            exe_path_key,
+                            sha256: String::new(),
+                            status: VtStatus::Error(e.clone()),
+                        });
+                        let _ = tx.send(VtScanMsg::Finished {
+                            checked: 0,
+                            threats: 0,
+                            from_cache: 0,
+                            note: Some(e),
+                        });
+                        return;
+                    }
+                },
+            };
+
+            if let Some(cached) = virustotal::get_cached(&cache, &sha, now) {
+                let threats = usize::from(cached.malicious > 0);
+                let _ = tx.send(VtScanMsg::Result {
+                    exe_path_key,
+                    sha256: sha,
+                    status: VtStatus::Checked(cached),
+                });
+                let _ = tx.send(VtScanMsg::Finished {
+                    checked: 1,
+                    threats,
+                    from_cache: 1,
+                    note: None,
+                });
+                return;
+            }
+
+            if dry_run || !cfg!(target_os = "windows") {
+                let rep = virustotal::simulated_lookup(&sha, &entry.name, &exe_path);
+                let threats = usize::from(rep.malicious > 0);
+                let _ = tx.send(VtScanMsg::Result {
+                    exe_path_key,
+                    sha256: sha,
+                    status: VtStatus::Checked(rep),
+                });
+                let _ = tx.send(VtScanMsg::Finished {
+                    checked: 1,
+                    threats,
+                    from_cache: 0,
+                    note: None,
+                });
+                return;
+            }
+
+            let Some(api_key) = virustotal::load_api_key() else {
+                let msg = "Falta VT_API_KEY (presiona F2 para configurarla).".to_string();
+                let _ = tx.send(VtScanMsg::Result {
+                    exe_path_key,
+                    sha256: sha,
+                    status: VtStatus::Error(msg.clone()),
+                });
+                let _ = tx.send(VtScanMsg::Finished {
+                    checked: 0,
+                    threats: 0,
+                    from_cache: 0,
+                    note: Some(msg),
+                });
+                return;
+            };
+
+            match virustotal::query_hash(&api_key, &sha) {
+                Ok(rep) => {
+                    let threats = usize::from(rep.malicious > 0);
+                    cache.insert(sha.to_lowercase(), rep.clone());
+                    virustotal::save_cache(&cache);
+                    let _ = tx.send(VtScanMsg::Result {
+                        exe_path_key,
+                        sha256: sha,
+                        status: VtStatus::Checked(rep),
+                    });
+                    let _ = tx.send(VtScanMsg::Finished {
+                        checked: 1,
+                        threats,
+                        from_cache: 0,
+                        note: None,
+                    });
+                }
+                Err(err) => {
+                    let msg = err.message();
+                    let _ = tx.send(VtScanMsg::Result {
+                        exe_path_key,
+                        sha256: sha,
+                        status: VtStatus::Error(msg.clone()),
+                    });
+                    let _ = tx.send(VtScanMsg::Finished {
+                        checked: 0,
+                        threats: 0,
+                        from_cache: 0,
+                        note: Some(msg),
+                    });
+                }
+            }
+        });
+        self.vt_rx = Some(rx);
+    }
+
+    fn start_vt_scan_batch(&mut self, include_all: bool, auto_silent: bool) {
+        if self.proc_vt_running {
+            if !auto_silent {
+                self.notice = Some("Ya hay un escaneo de VirusTotal en curso (presiona S para pausar).".into());
+            }
+            return;
+        }
+
+        // Collect unique executables ordered by highest local risk / unsigned first.
+        let mut seen_keys = HashSet::new();
+        let mut candidates: Vec<(u8, bool, String, String, String, Option<String>)> = Vec::new();
+        for p in &self.processes {
+            if p.exe_path.is_none() || matches!(p.vt, VtStatus::Checked(_)) {
+                continue;
+            }
+            if !include_all && !p.should_smart_scan() {
+                continue;
+            }
+            let Some(path) = &p.exe_path else {
+                continue;
+            };
+            let key = path.to_lowercase();
+            if seen_keys.insert(key.clone()) {
+                candidates.push((
+                    p.risk_level().severity_rank(),
+                    !p.should_smart_scan(),
+                    key,
+                    path.clone(),
+                    p.name.clone(),
+                    p.sha256.clone(),
+                ));
+            }
+        }
+
+        if candidates.is_empty() {
+            if auto_silent {
+                self.proc_vt_status = Some("Procesos sospechosos ya verificados en caché.".into());
+            } else {
+                self.notice = Some(if include_all {
+                    "Todos los procesos accesibles ya fueron analizados en VirusTotal.".into()
+                } else {
+                    "No hay ejecutables sin firma o sospechosos pendientes de análisis.".into()
+                });
+            }
+            return;
+        }
+
+        candidates.sort_by_key(|(rank, signed_tail, _, _, name, _)| {
+            (*rank, *signed_tail, name.to_lowercase())
+        });
+
+        let queued_keys: HashSet<String> = candidates
+            .iter()
+            .map(|(_, _, k, _, _, _)| k.clone())
+            .collect();
+        for p in &mut self.processes {
+            if let Some(path) = &p.exe_path {
+                if queued_keys.contains(&path.to_lowercase()) {
+                    p.vt = VtStatus::Queued;
+                }
+            }
+        }
+
+        struct VtJob {
+            exe_path_key: String,
+            exe_path: String,
+            name: String,
+            existing_sha: Option<String>,
+            retries: u8,
+        }
+
+        let jobs: Vec<VtJob> = candidates
+            .into_iter()
+            .map(|(_, _, exe_path_key, exe_path, name, existing_sha)| VtJob {
+                exe_path_key,
+                exe_path,
+                name,
+                existing_sha,
+                retries: 0,
+            })
+            .collect();
+
+        let total = jobs.len();
+        let mode_label = if include_all { "todos" } else { "inteligente" };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_worker = Arc::clone(&cancel);
+        self.vt_cancel = Some(cancel);
+        self.proc_vt_running = true;
+        self.proc_vt_status = Some(format!(
+            "Escaneo paralelo ({mode_label}): 0/{total} binarios"
+        ));
+
+        let dry_run = self.dry_run;
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let queue = Mutex::new(VecDeque::from(jobs));
+            let cache: Mutex<HashMap<String, VtReport>> = Mutex::new(virustotal::load_cache());
+            let cooldown_until = AtomicU64::new(0);
+            let stop_note: Mutex<Option<String>> = Mutex::new(None);
+            let done = AtomicUsize::new(0);
+            let threats = AtomicUsize::new(0);
+            let from_cache = AtomicUsize::new(0);
+            let api_key = if dry_run || !cfg!(target_os = "windows") {
+                None
+            } else {
+                virustotal::load_api_key()
+            };
+
+            let worker_count = VT_PARALLEL_WORKERS.min(total).max(1);
+            thread::scope(|s| {
+                for worker_id in 0..worker_count {
+                    let tx = &tx;
+                    let queue = &queue;
+                    let cache = &cache;
+                    let cooldown_until = &cooldown_until;
+                    let stop_note = &stop_note;
+                    let done = &done;
+                    let threats = &threats;
+                    let from_cache = &from_cache;
+                    let cancel_worker = &cancel_worker;
+                    let api_key = &api_key;
+
+                    s.spawn(move || loop {
+                        if cancel_worker.load(Ordering::Relaxed) {
+                            break;
+                        }
+
+                        let mut job = match queue.lock().unwrap().pop_front() {
+                            Some(j) => j,
+                            None => break,
+                        };
+
+                        let _ = tx.send(VtScanMsg::Checking(job.exe_path_key.clone()));
+
+                        let sha = match job.existing_sha.take() {
+                            Some(h) => h,
+                            None => match processes::compute_file_hash(&job.exe_path) {
+                                Ok(h) => {
+                                    let _ = tx.send(VtScanMsg::HashComputed {
+                                        exe_path_key: job.exe_path_key.clone(),
+                                        sha256: h.clone(),
+                                    });
+                                    h
+                                }
+                                Err(e) => {
+                                    done.fetch_add(1, Ordering::Relaxed);
+                                    let _ = tx.send(VtScanMsg::Result {
+                                        exe_path_key: job.exe_path_key,
+                                        sha256: String::new(),
+                                        status: VtStatus::Error(e),
+                                    });
+                                    continue;
+                                }
+                            },
+                        };
+
+                        let cached_hit = {
+                            let guard = cache.lock().unwrap();
+                            virustotal::get_cached(&guard, &sha, now_unix())
+                        };
+                        if let Some(cached) = cached_hit {
+                            let d = done.fetch_add(1, Ordering::Relaxed) + 1;
+                            from_cache.fetch_add(1, Ordering::Relaxed);
+                            if cached.malicious > 0 {
+                                threats.fetch_add(1, Ordering::Relaxed);
+                            }
+                            let _ = tx.send(VtScanMsg::Result {
+                                exe_path_key: job.exe_path_key,
+                                sha256: sha,
+                                status: VtStatus::Checked(cached),
+                            });
+                            let _ = tx.send(VtScanMsg::Status(format!(
+                                "Escaneo paralelo ({mode_label}): {d}/{total}"
+                            )));
+                            continue;
+                        }
+
+                        if dry_run || !cfg!(target_os = "windows") {
+                            thread::sleep(Duration::from_millis(150));
+                            if cancel_worker.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            let rep = virustotal::simulated_lookup(&sha, &job.name, &job.exe_path);
+                            let d = done.fetch_add(1, Ordering::Relaxed) + 1;
+                            if rep.malicious > 0 {
+                                threats.fetch_add(1, Ordering::Relaxed);
+                            }
+                            {
+                                let mut guard = cache.lock().unwrap();
+                                guard.insert(sha.to_lowercase(), rep.clone());
+                            }
+                            let _ = tx.send(VtScanMsg::Result {
+                                exe_path_key: job.exe_path_key,
+                                sha256: sha,
+                                status: VtStatus::Checked(rep),
+                            });
+                            let _ = tx.send(VtScanMsg::Status(format!(
+                                "Escaneo paralelo ({mode_label}): {d}/{total}"
+                            )));
+                            continue;
+                        }
+
+                        let Some(ref key) = api_key else {
+                            let msg = "Falta VT_API_KEY (presiona F2 para configurarla).".to_string();
+                            {
+                                let mut guard = stop_note.lock().unwrap();
+                                if guard.is_none() {
+                                    *guard = Some(msg.clone());
+                                }
+                            }
+                            cancel_worker.store(true, Ordering::Relaxed);
+                            let _ = tx.send(VtScanMsg::Result {
+                                exe_path_key: job.exe_path_key,
+                                sha256: sha,
+                                status: VtStatus::Error(msg),
+                            });
+                            break;
+                        };
+
+                        // Wait out any active HTTP 429 cooldown before sending a live request.
+                        loop {
+                            if cancel_worker.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            let until = cooldown_until.load(Ordering::Relaxed);
+                            let now = now_unix();
+                            if now >= until {
+                                break;
+                            }
+                            if worker_id == 0 {
+                                let rem = until.saturating_sub(now);
+                                let d = done.load(Ordering::Relaxed);
+                                let _ = tx.send(VtScanMsg::Status(format!(
+                                    "Cuota VT (429): reanudando en {rem}s ({d}/{total})..."
+                                )));
+                            }
+                            thread::sleep(Duration::from_millis(250));
+                        }
+                        if cancel_worker.load(Ordering::Relaxed) {
+                            break;
+                        }
+
+                        match virustotal::query_hash(key, &sha) {
+                            Ok(rep) => {
+                                let d = done.fetch_add(1, Ordering::Relaxed) + 1;
+                                if rep.malicious > 0 {
+                                    threats.fetch_add(1, Ordering::Relaxed);
+                                }
+                                {
+                                    let mut guard = cache.lock().unwrap();
+                                    guard.insert(sha.to_lowercase(), rep.clone());
+                                    virustotal::save_cache(&guard);
+                                }
+                                let _ = tx.send(VtScanMsg::Result {
+                                    exe_path_key: job.exe_path_key,
+                                    sha256: sha,
+                                    status: VtStatus::Checked(rep),
+                                });
+                                let _ = tx.send(VtScanMsg::Status(format!(
+                                    "Escaneo paralelo ({mode_label}): {d}/{total}"
+                                )));
+                            }
+                            Err(VtQueryError::RateLimited) => {
+                                if job.retries < 3 {
+                                    job.retries += 1;
+                                    let retry_key = job.exe_path_key.clone();
+                                    job.existing_sha = Some(sha);
+                                    cooldown_until.fetch_max(
+                                        now_unix().saturating_add(VT_RATE_LIMIT_COOLDOWN_SECS),
+                                        Ordering::Relaxed,
+                                    );
+                                    queue.lock().unwrap().push_front(job);
+                                    let _ = tx.send(VtScanMsg::Queued(retry_key));
+                                    let _ = tx.send(VtScanMsg::Status(format!(
+                                        "Cuota VT (429): pausando {VT_RATE_LIMIT_COOLDOWN_SECS}s antes de reintentar..."
+                                    )));
+                                } else {
+                                    let msg = VtQueryError::RateLimited.message();
+                                    {
+                                        let mut guard = stop_note.lock().unwrap();
+                                        if guard.is_none() {
+                                            *guard = Some(msg.clone());
+                                        }
+                                    }
+                                    cancel_worker.store(true, Ordering::Relaxed);
+                                    let _ = tx.send(VtScanMsg::Result {
+                                        exe_path_key: job.exe_path_key,
+                                        sha256: sha,
+                                        status: VtStatus::Error(msg),
+                                    });
+                                    break;
+                                }
+                            }
+                            Err(err @ VtQueryError::Unauthorized) => {
+                                let msg = err.message();
+                                {
+                                    let mut guard = stop_note.lock().unwrap();
+                                    if guard.is_none() {
+                                        *guard = Some(msg.clone());
+                                    }
+                                }
+                                cancel_worker.store(true, Ordering::Relaxed);
+                                let _ = tx.send(VtScanMsg::Result {
+                                    exe_path_key: job.exe_path_key,
+                                    sha256: sha,
+                                    status: VtStatus::Error(msg),
+                                });
+                                break;
+                            }
+                            Err(err) => {
+                                let d = done.fetch_add(1, Ordering::Relaxed) + 1;
+                                let _ = tx.send(VtScanMsg::Result {
+                                    exe_path_key: job.exe_path_key,
+                                    sha256: sha,
+                                    status: VtStatus::Error(err.message()),
+                                });
+                                let _ = tx.send(VtScanMsg::Status(format!(
+                                    "Escaneo paralelo ({mode_label}): {d}/{total}"
+                                )));
+                            }
+                        }
+                    });
+                }
+            });
+
+            let note = stop_note.into_inner().unwrap();
+            let note = if note.is_none() && cancel_worker.load(Ordering::Relaxed) {
+                Some("Escaneo pausado.".into())
+            } else {
+                note
+            };
+            let _ = tx.send(VtScanMsg::Finished {
+                checked: done.load(Ordering::Relaxed),
+                threats: threats.load(Ordering::Relaxed),
+                from_cache: from_cache.load(Ordering::Relaxed),
+                note,
+            });
+        });
+        self.vt_rx = Some(rx);
+    }
+
+    fn on_key_processes(&mut self, code: KeyCode) {
+        if self.proc_vt_editing_key {
+            match code {
+                KeyCode::Esc => {
+                    self.proc_vt_editing_key = false;
+                    self.proc_vt_key_input.clear();
+                }
+                KeyCode::Backspace => {
+                    self.proc_vt_key_input.pop();
+                }
+                KeyCode::Enter => match virustotal::save_api_key(&self.proc_vt_key_input) {
+                    Ok(path) => {
+                        self.proc_vt_editing_key = false;
+                        self.proc_vt_key_input.clear();
+                        self.notice = Some(format!("VT API Key guardada en {}", path.display()));
+                        if !self.processes.is_empty() && !self.proc_vt_running {
+                            self.start_vt_scan_batch(false, true);
+                        }
+                    }
+                    Err(e) => self.notice = Some(e),
+                },
+                KeyCode::Char(c) => self.proc_vt_key_input.push(c),
+                _ => {}
+            }
+            return;
+        }
+
+        if self.proc_loading {
+            if matches!(code, KeyCode::Esc | KeyCode::Char('q')) {
+                self.cancel_vt_scan();
+                self.screen = Screen::MainMenu;
+            }
+            return;
+        }
+
+        if let Some(target_pid) = self.proc_confirm_kill {
+            match code {
+                KeyCode::Enter | KeyCode::Char('s') | KeyCode::Char('S') | KeyCode::Char('y') | KeyCode::Char('Y') => {
+                    self.proc_confirm_kill = None;
+                    if let Some(entry) = self.processes.iter().find(|p| p.pid == target_pid).cloned() {
+                        match processes::terminate_process(&entry, self.dry_run) {
+                            Ok(msg) => {
+                                let audit = AuditReport {
+                                    timestamp_unix: now_unix(),
+                                    timestamp_text: String::new(),
+                                    detected_os: self.os.raw_caption.clone(),
+                                    profile_used: "Explorador de Procesos (Terminar)".into(),
+                                    dry_run: self.dry_run,
+                                    restore_point_status: "N/A (terminación de proceso)".into(),
+                                    steps: vec![AuditStepEntry {
+                                        id: format!("kill_{}", entry.pid),
+                                        title: format!("{} (PID {})", entry.name, entry.pid),
+                                        status: "ok".into(),
+                                        details: vec![
+                                            entry.exe_path.clone().unwrap_or_default(),
+                                            entry.sha256.clone().unwrap_or_default(),
+                                        ],
+                                    }],
+                                };
+                                let _ = write_audit_report(&audit);
+                                self.processes.retain(|p| p.pid != target_pid);
+                                let vis_len = self.visible_process_indices().len();
+                                if vis_len == 0 {
+                                    self.proc_cursor = 0;
+                                } else {
+                                    self.proc_cursor = self.proc_cursor.min(vis_len - 1);
+                                }
+                                self.notice = Some(msg);
+                            }
+                            Err(err) => {
+                                let audit = AuditReport {
+                                    timestamp_unix: now_unix(),
+                                    timestamp_text: String::new(),
+                                    detected_os: self.os.raw_caption.clone(),
+                                    profile_used: "Explorador de Procesos (Terminar)".into(),
+                                    dry_run: self.dry_run,
+                                    restore_point_status: "N/A (terminación de proceso)".into(),
+                                    steps: vec![AuditStepEntry {
+                                        id: format!("kill_{}", entry.pid),
+                                        title: format!("{} (PID {})", entry.name, entry.pid),
+                                        status: "failed".into(),
+                                        details: vec![err.clone()],
+                                    }],
+                                };
+                                let _ = write_audit_report(&audit);
+                                self.notice = Some(err);
+                            }
+                        }
+                    }
+                }
+                KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
+                    self.proc_confirm_kill = None;
+                    self.notice = Some("Terminación cancelada.".into());
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        if code == KeyCode::F(2) {
+            self.proc_vt_editing_key = true;
+            self.proc_vt_key_input.clear();
+            return;
+        }
+
+        let len = self.visible_process_indices().len();
+        match code {
+            KeyCode::Up if len > 0 => {
+                self.proc_cursor = (self.proc_cursor + len - 1) % len;
+                self.detail_scroll = 0;
+            }
+            KeyCode::Down if len > 0 => {
+                self.proc_cursor = (self.proc_cursor + 1) % len;
+                self.detail_scroll = 0;
+            }
+            KeyCode::Char('r') | KeyCode::Char('R') => {
+                self.cancel_vt_scan();
+                self.start_processes_scan();
+            }
+            KeyCode::Char('v') | KeyCode::Char('V') => self.start_vt_scan_single(),
+            KeyCode::Char('a') | KeyCode::Char('A') => self.start_vt_scan_batch(true, false),
+            KeyCode::Char('s') | KeyCode::Char('S') => {
+                if self.proc_vt_running {
+                    self.cancel_vt_scan();
+                    self.proc_vt_status = Some("Escaneo VT pausado por el usuario.".into());
+                } else {
+                    self.start_vt_scan_batch(false, false);
+                }
+            }
+            KeyCode::Char('f') | KeyCode::Char('F') => {
+                self.proc_filter = self.proc_filter.next();
+                self.proc_cursor = 0;
+                self.detail_scroll = 0;
+            }
+            KeyCode::Char('t') | KeyCode::Char('T') => {
+                self.proc_view = self.proc_view.toggle();
+                self.proc_cursor = 0;
+                self.detail_scroll = 0;
+            }
+            KeyCode::Char('k') | KeyCode::Char('K') => {
+                if let Some(entry) = self.selected_process().cloned() {
+                    if entry.is_critical_system {
+                        self.notice = Some(format!(
+                            "Bloqueado: '{}' (PID {}) es un proceso crítico del sistema.",
+                            entry.name, entry.pid
+                        ));
+                    } else if !self.can_apply() {
+                        self.notice = Some(
+                            "Se necesitan permisos de administrador para terminar procesos.".into(),
+                        );
+                    } else {
+                        self.proc_confirm_kill = Some(entry.pid);
+                    }
+                }
+            }
+            KeyCode::Char('g') | KeyCode::Char('G') => {
+                if let Some(entry) = self.selected_process().cloned() {
+                    self.cancel_vt_scan();
+                    self.history = load_history();
+                    self.reset_ai_session();
+                    self.screen = Screen::AiAssistant;
+                    self.send_ai_turn(entry.to_ai_prompt());
+                }
+            }
+            KeyCode::Esc | KeyCode::Char('q') => {
+                self.cancel_vt_scan();
+                self.screen = Screen::MainMenu;
+            }
             _ => {}
         }
     }
@@ -1249,6 +2074,155 @@ impl App {
             }
         }
 
+        if let Some(rx) = &self.proc_rx {
+            match rx.try_recv() {
+                Ok(list) => {
+                    self.processes = list;
+                    self.proc_cursor = 0;
+                    self.proc_loading = false;
+                    self.proc_rx = None;
+                    if self.dry_run || virustotal::load_api_key().is_some() {
+                        self.start_vt_scan_batch(false, true);
+                    } else {
+                        self.proc_vt_status =
+                            Some("Sin VT Key (presiona F2 para escaneo automático)".into());
+                    }
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => {
+                    self.proc_loading = false;
+                    self.proc_rx = None;
+                }
+            }
+        }
+
+        if let Some(rx) = &self.vt_rx {
+            let mut finished = false;
+            loop {
+                match rx.try_recv() {
+                    Ok(msg) => match msg {
+                        VtScanMsg::Status(s) => self.proc_vt_status = Some(s),
+                        VtScanMsg::Queued(key) => {
+                            for p in &mut self.processes {
+                                if p.exe_path.as_deref().map(str::to_lowercase).as_deref()
+                                    == Some(key.as_str())
+                                {
+                                    p.vt = VtStatus::Queued;
+                                }
+                            }
+                        }
+                        VtScanMsg::Checking(key) => {
+                            for p in &mut self.processes {
+                                if p.exe_path.as_deref().map(str::to_lowercase).as_deref()
+                                    == Some(key.as_str())
+                                {
+                                    p.vt = VtStatus::Checking;
+                                }
+                            }
+                        }
+                        VtScanMsg::HashComputed { exe_path_key, sha256 } => {
+                            for p in &mut self.processes {
+                                if p.exe_path.as_deref().map(str::to_lowercase).as_deref()
+                                    == Some(exe_path_key.as_str())
+                                {
+                                    p.sha256 = Some(sha256.clone());
+                                }
+                            }
+                        }
+                        VtScanMsg::Result {
+                            exe_path_key,
+                            sha256,
+                            status,
+                        } => {
+                            for p in &mut self.processes {
+                                if p.exe_path.as_deref().map(str::to_lowercase).as_deref()
+                                    == Some(exe_path_key.as_str())
+                                {
+                                    if !sha256.is_empty() {
+                                        p.sha256 = Some(sha256.clone());
+                                    }
+                                    p.vt = status.clone();
+                                }
+                            }
+                        }
+                        VtScanMsg::Finished {
+                            checked,
+                            threats,
+                            from_cache,
+                            note,
+                        } => {
+                            self.proc_vt_running = false;
+                            self.vt_cancel = None;
+                            for p in &mut self.processes {
+                                if matches!(p.vt, VtStatus::Queued | VtStatus::Checking) {
+                                    p.vt = VtStatus::NotChecked;
+                                }
+                            }
+                            let base = format!(
+                                "VT finalizado: {checked} analizados ({from_cache} caché), {threats} amenazas"
+                            );
+                            self.proc_vt_status = Some(match &note {
+                                Some(n) => format!("{base} — {n}"),
+                                None => base,
+                            });
+                            if threats > 0 {
+                                let mut seen = HashSet::new();
+                                let mut steps = Vec::new();
+                                for p in &self.processes {
+                                    if let VtStatus::Checked(rep) = &p.vt {
+                                        if rep.malicious > 0 && seen.insert(rep.sha256.clone()) {
+                                            steps.push(AuditStepEntry {
+                                                id: format!("vt_{}", p.pid),
+                                                title: format!(
+                                                    "{} ({}/{} motores)",
+                                                    p.name, rep.malicious, rep.total_engines
+                                                ),
+                                                status: "failed".into(),
+                                                details: vec![
+                                                    p.exe_path.clone().unwrap_or_default(),
+                                                    format!("SHA-256: {}", rep.sha256),
+                                                    rep.threat_label.clone().unwrap_or_default(),
+                                                ],
+                                            });
+                                        }
+                                    }
+                                }
+                                if !steps.is_empty() {
+                                    let audit = AuditReport {
+                                        timestamp_unix: now_unix(),
+                                        timestamp_text: String::new(),
+                                        detected_os: self.os.raw_caption.clone(),
+                                        profile_used: "Explorador de Procesos (VT)".into(),
+                                        dry_run: self.dry_run,
+                                        restore_point_status: "Solo lectura (consulta de hashes)".into(),
+                                        steps,
+                                    };
+                                    let _ = write_audit_report(&audit);
+                                }
+                            }
+                            finished = true;
+                            break;
+                        }
+                    },
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        self.proc_vt_running = false;
+                        self.vt_cancel = None;
+                        for p in &mut self.processes {
+                            if matches!(p.vt, VtStatus::Queued | VtStatus::Checking) {
+                                p.vt = VtStatus::NotChecked;
+                            }
+                        }
+                        finished = true;
+                        break;
+                    }
+                }
+            }
+            if finished {
+                self.vt_rx = None;
+            }
+        }
+
         if let Some(rx) = &self.ai_rx {
             match rx.try_recv() {
                 Ok(ans) => {
@@ -1440,4 +2414,89 @@ fn spawn_printer_worker(
         let _ = tx.send(PrinterProgressMsg::Finished(path));
     });
     rx
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::modules::os_detect::{self, WindowsVersion};
+    use std::time::Instant;
+
+    fn drain_until_vt_done(app: &mut App) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while (app.proc_loading || app.proc_vt_running) && Instant::now() < deadline {
+            app.poll_worker();
+            thread::sleep(Duration::from_millis(20));
+        }
+        app.poll_worker();
+    }
+
+    #[test]
+    fn processes_screen_auto_starts_parallel_smart_scan() {
+        let os = os_detect::detect_os(WindowsVersion::from_cli_arg("win10"));
+        let mut app = App::new(os, true, true);
+
+        app.screen = Screen::Processes;
+        app.start_processes_scan();
+        drain_until_vt_done(&mut app);
+
+        assert!(!app.proc_loading);
+        assert!(!app.proc_vt_running);
+
+        let fake_svchost = app
+            .processes
+            .iter()
+            .find(|p| p.name == "svchost.exe" && p.risk_level() == RiskLevel::Malicious)
+            .expect("auto smart scan should flag fake svchost via VT");
+        assert!(matches!(
+            fake_svchost.vt,
+            VtStatus::Checked(ref r) if r.malicious == 42
+        ));
+
+        let crack = app
+            .processes
+            .iter()
+            .find(|p| p.name == "crack_patch.exe")
+            .expect("crack_patch present");
+        assert_eq!(crack.risk_level(), RiskLevel::Malicious);
+
+        let tmp = app
+            .processes
+            .iter()
+            .find(|p| p.name == "updater_tmp.exe")
+            .expect("updater_tmp present");
+        assert!(matches!(tmp.vt, VtStatus::Checked(ref r) if r.not_found));
+    }
+
+    #[test]
+    fn pressing_a_scans_all_unique_processes_in_parallel() {
+        let os = os_detect::detect_os(WindowsVersion::from_cli_arg("win10"));
+        let mut app = App::new(os, true, true);
+
+        app.screen = Screen::Processes;
+        app.start_processes_scan();
+        drain_until_vt_done(&mut app);
+
+        // Signed chrome.exe is not checked during smart scan, then checked via 'A'.
+        let chrome_before: Vec<_> = app
+            .processes
+            .iter()
+            .filter(|p| p.name == "chrome.exe")
+            .collect();
+        assert_eq!(chrome_before.len(), 2);
+        assert!(matches!(chrome_before[0].vt, VtStatus::NotChecked));
+
+        app.on_key_processes(KeyCode::Char('a'));
+        assert!(app.proc_vt_running);
+        drain_until_vt_done(&mut app);
+
+        assert!(!app.proc_vt_running);
+        for p in app.processes.iter().filter(|p| p.exe_path.is_some()) {
+            assert!(
+                matches!(p.vt, VtStatus::Checked(_)),
+                "expected {} to be checked after 'A'",
+                p.name
+            );
+        }
+    }
 }

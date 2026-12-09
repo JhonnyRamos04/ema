@@ -9,6 +9,10 @@ dist/
 gemini.key
 optimizer-tui/gemini.key
 specs/corpo-ints.md
+virustotal.key
+optimizer-tui/virustotal.key
+vt_cache.json
+optimizer-tui/vt_cache.json
 optimizer_audit_*.json
 optimizer_history.jsonl
 *.log

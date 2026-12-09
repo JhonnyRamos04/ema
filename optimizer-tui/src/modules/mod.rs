@@ -4,5 +4,7 @@ pub mod gemini;
 pub mod hardware;
 pub mod network_printers;
 pub mod os_detect;
+pub mod processes;
 pub mod startup;
 pub mod tweaks;
+pub mod virustotal;
