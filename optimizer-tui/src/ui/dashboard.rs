@@ -1,0 +1,234 @@
+use super::{is_compact_height, render_scrollable_paragraph, split_responsive, ACCENT, MUTED, OK, WARN};
+use crate::app::App;
+use crate::modules::network_printers::detected_arch;
+use crate::modules::tweaks::{self, Profile};
+use ratatui::prelude::*;
+use ratatui::widgets::{Block, Borders, List, ListItem, ListState};
+
+/// Top-level menu: choose between PC Optimization and Universal Printer Bridge.
+pub fn draw_main_menu(f: &mut Frame, area: Rect, app: &App) {
+    let [left, right] = split_responsive(area, 48, 58);
+    let tight = left.height < 22;
+
+    let menu_entries = [
+        ("1. Optimizar esta PC", "Acelera Windows y quita telemetría."),
+        ("2. Apps de inicio", "Activa o desactiva programas al arrancar."),
+        ("3. Auto Diag + Fallas", "CPU, RAM y errores recientes (48h)."),
+        ("4. Salud de Discos (SMART)", "Temperatura, sectores dañados y espacio."),
+        ("5. Conectar Impresora de Red", "Arregla 0x0000011b y conecta Win7 <-> Win10."),
+        ("6. Asistente IA (EMA)", "4 soluciones + 1 rebuscada (máx. 4 turnos)."),
+        ("7. Historial de cambios", "Ver qué se aplicó y resultados previos."),
+    ];
+
+    let items: Vec<ListItem> = menu_entries
+        .iter()
+        .enumerate()
+        .map(|(i, (title, desc))| {
+            if tight {
+                ListItem::new(Line::from(Span::styled(*title, Style::default().bold())))
+            } else {
+                let mut item_lines = vec![
+                    Line::from(Span::styled(*title, Style::default().bold())),
+                    Line::from(Span::styled(format!("   {desc}"), Style::default().fg(MUTED))),
+                ];
+                if i + 1 < menu_entries.len() {
+                    item_lines.push(Line::raw(""));
+                }
+                ListItem::new(item_lines)
+            }
+        })
+        .collect();
+
+    let list = List::new(items)
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(" EMA — Menú principal ")
+                .title_style(Style::default().fg(ACCENT).bold()),
+        )
+        .highlight_style(Style::default().fg(ACCENT).add_modifier(Modifier::REVERSED))
+        .highlight_symbol("> ");
+    let mut state = ListState::default().with_selected(Some(app.menu_index));
+    f.render_stateful_widget(list, left, &mut state);
+
+    let mut lines = vec![
+        Line::from(vec![
+            Span::raw("Sistema detectado: "),
+            Span::styled(app.os.version.label(), Style::default().fg(ACCENT).bold()),
+            Span::raw(format!(" ({})", detected_arch())),
+        ]),
+        Line::raw(""),
+    ];
+
+    match app.menu_index {
+        0 => {
+            lines.push(Line::from(Span::styled(
+                "Optimizador seguro en 1 clic",
+                Style::default().fg(OK).bold(),
+            )));
+            lines.push(Line::raw(""));
+            lines.push(Line::raw("  + Crea punto de restauración antes de tocar nada."));
+            lines.push(Line::raw("  + Adapta los ajustes a Win 7, 10 u 11."));
+            lines.push(Line::raw("  + Bandeja de procesos en vivo mientras aplica."));
+        }
+        1 => {
+            lines.push(Line::from(Span::styled(
+                "Gestor reversible de Apps de Inicio",
+                Style::default().fg(OK).bold(),
+            )));
+            lines.push(Line::raw(""));
+            lines.push(Line::raw("  + Muestra programas que arrancan con Windows."));
+            lines.push(Line::raw("  + Desactiva con Espacio y aplica con Enter."));
+            lines.push(Line::raw("  + Respaldo automático para reactivar cuando quieras."));
+        }
+        2 => {
+            lines.push(Line::from(Span::styled(
+                "Auto Diag + Fallas (< 5 segundos)",
+                Style::default().fg(OK).bold(),
+            )));
+            lines.push(Line::raw(""));
+            lines.push(Line::raw("  + Inspección de CPU, RAM y salud SMART de discos."));
+            lines.push(Line::raw("  + Lee errores críticos del Visor de Eventos (48h)."));
+            lines.push(Line::raw("  + Envía las fallas directo a EMA IA con la tecla G."));
+        }
+        3 => {
+            lines.push(Line::from(Span::styled(
+                "Salud de Discos y Almacenamiento (SMART)",
+                Style::default().fg(OK).bold(),
+            )));
+            lines.push(Line::raw(""));
+            lines.push(Line::raw("  + Temperatura, horas de uso y vida útil SSD."));
+            lines.push(Line::raw("  + Sectores reasignados, pendientes e incorregibles."));
+            lines.push(Line::raw("  + Espacio libre por partición (C:, D:, etc.)."));
+        }
+        4 => {
+            lines.push(Line::from(Span::styled(
+                "Puente Universal de Impresoras",
+                Style::default().fg(OK).bold(),
+            )));
+            lines.push(Line::raw(""));
+            lines.push(Line::raw("  + Prepara PCs Win10/11 servidor (0x0000011b + RPC)."));
+            lines.push(Line::raw("  + Conecta clientes Win7 a servidores 32 o 64 bits."));
+            lines.push(Line::raw("  + Puerto Local anti-errores y TCP/IP directo."));
+        }
+        5 => {
+            lines.push(Line::from(Span::styled(
+                "Asistente Técnico EMA (Gemini + Offline)",
+                Style::default().fg(OK).bold(),
+            )));
+            lines.push(Line::raw(""));
+            lines.push(Line::raw("  + Selección simple de problemas (máx. 4 iteraciones)."));
+            lines.push(Line::raw("  + 4 soluciones prácticas + 1 solución rebuscada."));
+            lines.push(Line::raw("  + Especializado en Win 7, 10 y 11 (con base offline)."));
+        }
+        _ => {
+            lines.push(Line::from(Span::styled(
+                "Historial de operaciones",
+                Style::default().fg(OK).bold(),
+            )));
+            lines.push(Line::raw(""));
+            lines.push(Line::raw("  + Registro local en optimizer_history.jsonl."));
+            lines.push(Line::raw("  + Fecha, módulo ejecutado y detalle paso a paso."));
+            lines.push(Line::raw("  + Útil para auditoría y soporte técnico."));
+        }
+    }
+
+    if !app.can_apply() {
+        lines.push(Line::raw(""));
+        lines.push(Line::from(Span::styled(
+            "Aviso: no se está ejecutando como administrador.",
+            Style::default().fg(WARN).bold(),
+        )));
+    }
+
+    render_scrollable_paragraph(f, right, "Información", lines, app.detail_scroll);
+}
+
+/// Home screen: one decision only — which profile.
+pub fn draw_home(f: &mut Frame, area: Rect, app: &App) {
+    let [left, right] = split_responsive(area, 45, 45);
+    let tight = is_compact_height(left) || left.height < 12;
+
+    let items: Vec<ListItem> = Profile::ALL
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let mut title = vec![Span::styled(format!("{}. {}", i + 1, p.title()), Style::default().bold())];
+            if *p == Profile::Recommended {
+                title.push(Span::styled("  (sugerido)", Style::default().fg(OK)));
+            }
+            if tight {
+                ListItem::new(vec![
+                    Line::from(title),
+                    Line::from(Span::styled(format!("   {}", p.summary()), Style::default().fg(MUTED))),
+                ])
+            } else {
+                ListItem::new(vec![
+                    Line::from(title),
+                    Line::from(Span::styled(format!("   {}", p.summary()), Style::default().fg(MUTED))),
+                    Line::raw(""),
+                ])
+            }
+        })
+        .collect();
+
+    let list = List::new(items)
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(" ¿Qué quieres hacer? ")
+                .title_style(Style::default().fg(ACCENT).bold()),
+        )
+        .highlight_style(Style::default().fg(ACCENT).add_modifier(Modifier::REVERSED))
+        .highlight_symbol("> ");
+    let mut state = ListState::default().with_selected(Some(app.profile_index));
+    f.render_stateful_widget(list, left, &mut state);
+
+    let lines = profile_preview_lines(app);
+    render_scrollable_paragraph(f, right, app.profile().title(), lines, app.detail_scroll);
+}
+
+fn profile_preview_lines(app: &App) -> Vec<Line<'static>> {
+    let profile = app.profile();
+    let mut lines = vec![
+        Line::from(Span::styled(
+            "Antes de cualquier cambio se crea un punto de restauración",
+            Style::default().fg(OK).bold(),
+        )),
+        Line::from(Span::styled(
+            "para que puedas volver atrás si algo no te convence.",
+            Style::default().fg(MUTED),
+        )),
+        Line::raw(""),
+    ];
+
+    if profile == Profile::Custom {
+        lines.push(Line::raw("Verás la lista completa de cambios y"));
+        lines.push(Line::raw("decidirás uno por uno qué aplicar."));
+    } else {
+        lines.push(Line::from(Span::styled("Esta opción va a:", Style::default().bold())));
+        let selection = tweaks::default_selection(&app.tweaks, profile);
+        for (t, on) in app.tweaks.iter().zip(selection) {
+            if on {
+                lines.push(Line::from(vec![
+                    Span::styled("  + ", Style::default().fg(OK)),
+                    Span::raw(t.title),
+                ]));
+            }
+        }
+    }
+
+    if !app.can_apply() {
+        lines.push(Line::raw(""));
+        lines.push(Line::from(Span::styled(
+            "No se está ejecutando como administrador: puedes mirar,",
+            Style::default().fg(WARN).bold(),
+        )));
+        lines.push(Line::from(Span::styled(
+            "pero para aplicar cambios usa clic derecho > 'Ejecutar como administrador'.",
+            Style::default().fg(WARN),
+        )));
+    }
+
+    lines
+}

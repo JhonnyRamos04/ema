@@ -1,0 +1,13 @@
+# Build artifacts & compiled executables
+optimizer-tui/target/
+dist/
+
+# Secrets & local runtime state (NEVER commit API keys)
+.env
+*.env
+!.env.example
+gemini.key
+optimizer-tui/gemini.key
+optimizer_audit_*.json
+optimizer_history.jsonl
+*.log

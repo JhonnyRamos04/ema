@@ -1,0 +1,4 @@
+/target
+optimizer_audit_*.json
+optimizer_history.jsonl
+gemini.key

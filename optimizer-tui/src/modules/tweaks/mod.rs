@@ -1,0 +1,208 @@
+pub mod win7;
+pub mod win_modern;
+
+use crate::modules::os_detect::WindowsVersion;
+use crate::utils::registry::{
+    self, RegValueType, RegistryEntry, ServiceAction, TweakAction,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Risk {
+    Safe,
+    Moderate,
+}
+
+impl Risk {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Risk::Safe => "Seguro",
+            Risk::Moderate => "Moderado",
+        }
+    }
+}
+
+/// One-click optimization profiles shown on the home screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Profile {
+    Recommended,
+    Safe,
+    Custom,
+}
+
+impl Profile {
+    pub const ALL: [Profile; 3] = [Profile::Recommended, Profile::Safe, Profile::Custom];
+
+    pub fn title(&self) -> &'static str {
+        match self {
+            Profile::Recommended => "Recomendado",
+            Profile::Safe => "Básico (extra seguro)",
+            Profile::Custom => "Personalizado",
+        }
+    }
+
+    pub fn summary(&self) -> &'static str {
+        match self {
+            Profile::Recommended => "PC más rápida y más privacidad.",
+            Profile::Safe => "Solo los cambios más seguros.",
+            Profile::Custom => "Elige cada cambio (técnicos).",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Tweak {
+    pub id: &'static str,
+    pub title: &'static str,
+    pub description: &'static str,
+    pub risk: Risk,
+    pub reversible: bool,
+    pub needs_restart: bool,
+    pub in_safe: bool,
+    pub in_recommended: bool,
+    pub actions: Vec<TweakAction>,
+}
+
+/// Returns only the tweaks compatible with the detected OS.
+pub fn catalog_for(os: WindowsVersion) -> Vec<Tweak> {
+    match os {
+        WindowsVersion::Windows7 => win7::catalog(),
+        WindowsVersion::Windows10 => win_modern::catalog(false),
+        WindowsVersion::Windows11 | WindowsVersion::Unknown => win_modern::catalog(true),
+    }
+}
+
+/// Pre-selects tweaks for a profile. Custom starts from the Recommended set.
+pub fn default_selection(tweaks: &[Tweak], profile: Profile) -> Vec<bool> {
+    tweaks
+        .iter()
+        .map(|t| match profile {
+            Profile::Safe => t.in_safe,
+            Profile::Recommended | Profile::Custom => t.in_recommended,
+        })
+        .collect()
+}
+
+/// Runs every action of a tweak. Continues on individual failures and
+/// reports them together so one missing service does not abort the rest.
+#[cfg(test)]
+pub fn run_tweak(tweak: &Tweak, dry_run: bool) -> Result<Vec<String>, String> {
+    run_tweak_with_log(tweak, dry_run, |_| {})
+}
+
+/// Runs every action of a tweak while emitting human-technical status lines
+/// for the live activity tray.
+pub fn run_tweak_with_log<F: FnMut(&str)>(
+    tweak: &Tweak,
+    dry_run: bool,
+    mut on_log: F,
+) -> Result<Vec<String>, String> {
+    let mut log = Vec::new();
+    let mut errors = Vec::new();
+
+    for action in &tweak.actions {
+        let tag = describe_action_short(action);
+        on_log(&tag);
+        let result = match action {
+            TweakAction::Registry(entry) => registry::apply_registry(entry, dry_run),
+            TweakAction::Service(svc) => registry::apply_service(svc, dry_run),
+            TweakAction::ScheduledTaskDisable(task) => {
+                registry::disable_scheduled_task(task, dry_run)
+            }
+            TweakAction::Command(cmd) => registry::run_native_command(cmd, dry_run),
+            TweakAction::CleanTempFiles => registry::clean_temp_files(dry_run),
+        };
+        match result {
+            Ok(line) => log.push(line),
+            Err(err) => {
+                on_log(&format!("[ERROR] {err}"));
+                errors.push(err);
+            }
+        }
+    }
+
+    if errors.is_empty() {
+        Ok(log)
+    } else {
+        Err(errors.join(" | "))
+    }
+}
+
+fn describe_action_short(action: &TweakAction) -> String {
+    match action {
+        TweakAction::Registry(e) => format!("[REG] {} = {}", e.name, e.value),
+        TweakAction::Service(s) => format!("[SVC] Servicio {} -> {}", s.name, s.start_mode),
+        TweakAction::ScheduledTaskDisable(t) => {
+            let short = t.rsplit('\\').next().unwrap_or(t);
+            format!("[TAREA] Desactivando {short}")
+        }
+        TweakAction::Command(c) => format!("[CMD] Ejecutando {}...", c.label),
+        TweakAction::CleanTempFiles => "[TEMP] Limpiando carpetas temporales...".into(),
+    }
+}
+
+// ---- Small builders to keep the catalogs readable ----
+
+pub(crate) fn reg_dword(path: &'static str, name: &'static str, value: &'static str) -> TweakAction {
+    TweakAction::Registry(RegistryEntry {
+        path,
+        name,
+        value,
+        value_type: RegValueType::DWord,
+    })
+}
+
+pub(crate) fn reg_sz(path: &'static str, name: &'static str, value: &'static str) -> TweakAction {
+    TweakAction::Registry(RegistryEntry {
+        path,
+        name,
+        value,
+        value_type: RegValueType::String,
+    })
+}
+
+pub(crate) fn svc(name: &'static str, start_mode: &'static str) -> TweakAction {
+    TweakAction::Service(ServiceAction { name, start_mode })
+}
+
+pub(crate) fn task(path: &'static str) -> TweakAction {
+    TweakAction::ScheduledTaskDisable(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn safe_profile_is_subset_of_recommended() {
+        for os in [
+            WindowsVersion::Windows7,
+            WindowsVersion::Windows10,
+            WindowsVersion::Windows11,
+        ] {
+            let tweaks = catalog_for(os);
+            assert!(!tweaks.is_empty());
+            for t in &tweaks {
+                if t.in_safe {
+                    assert!(t.in_recommended, "{} is safe but not recommended", t.id);
+                    assert_eq!(t.risk, Risk::Safe, "{} in safe profile must be Safe", t.id);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dry_run_never_fails() {
+        for t in catalog_for(WindowsVersion::Windows11) {
+            let log = run_tweak(&t, true).expect("dry run must succeed");
+            assert_eq!(log.len(), t.actions.len());
+        }
+    }
+
+    #[test]
+    fn win7_catalog_has_no_modern_only_tweaks() {
+        let ids: Vec<_> = catalog_for(WindowsVersion::Windows7).iter().map(|t| t.id).collect();
+        assert!(ids.contains(&"tls12"));
+        assert!(!ids.contains(&"edge_background"));
+        assert!(!ids.contains(&"windows_ai"));
+    }
+}
