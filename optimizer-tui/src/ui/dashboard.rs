@@ -9,18 +9,19 @@ use ratatui::widgets::{Block, Borders, List, ListItem, ListState};
 /// Top-level menu: choose between PC Optimization and Universal Printer Bridge.
 pub fn draw_main_menu(f: &mut Frame, area: Rect, app: &App) {
     let [left, right] = split_responsive(area, 48, 58);
-    let tight = left.height < 27;
+    let tight = left.height < 31;
 
     let menu_entries = [
-        ("1. Optimizar esta PC", "Acelera Windows y quita telemetría."),
+        ("1. Optimizar esta PC", "Acelera Windows y verifica estado real."),
         ("2. Apps de inicio", "Activa o desactiva programas al arrancar."),
         ("3. Auto Diag + Fallas", "CPU, RAM y errores recientes (48h)."),
         ("4. Salud de Discos (SMART)", "Temperatura, sectores dañados y espacio."),
         ("5. Explorador de Procesos (VT)", "Árbol de procesos, hashes y VirusTotal."),
-        ("6. Conectar Impresora de Red", "Arregla 0x0000011b y conecta Win7 <-> Win10."),
-        ("7. Asistente IA (EMA)", "4 soluciones + 1 rebuscada (máx. 4 turnos)."),
+        ("6. Conectar Impresora de Red", "0x0000011b, drivers universales y red."),
+        ("7. Asistente IA (EMA)", "4 soluciones + 1 rebuscada (proxy auto)."),
         ("8. Historial de cambios", "Ver qué se aplicó y resultados previos."),
-        ("9. Módulo CORPOSALUD", "Checklist y auto-config Oracle/Centura/SMB."),
+        ("9. Módulo CORPOSALUD", "Checklist y despliegue Zero-Touch."),
+        ("0. Reparación Rápida", "Spooler, Red/DNS, SFC y DISM en 1 clic."),
     ];
 
     let items: Vec<ListItem> = menu_entries
@@ -144,15 +145,25 @@ pub fn draw_main_menu(f: &mut Frame, area: Rect, app: &App) {
             lines.push(Line::raw("  + Fecha, módulo ejecutado y detalle paso a paso."));
             lines.push(Line::raw("  + Útil para auditoría y soporte técnico."));
         }
-        _ => {
+        8 => {
             lines.push(Line::from(Span::styled(
                 "Módulo CORPOSALUD (ADM / RRHH / SALUD)",
                 Style::default().fg(OK).bold(),
             )));
             lines.push(Line::raw(""));
             lines.push(Line::raw("  + Checklist automático: .NET 3.5, Oracle 10g, Centura 1.5/2.1, SMB 1.0."));
-            lines.push(Line::raw("  + Auto-configura NLS_LANG (WOW6432Node), OCI32, SMB 1.0 y regional."));
-            lines.push(Line::raw("  + Verifica conectividad al servidor y analiza fallas con EMA IA."));
+            lines.push(Line::raw("  + Despliegue Zero-Touch (D) con progreso en vivo desde corposalud_pkg."));
+            lines.push(Line::raw("  + Auto-configura NLS_LANG, OCI32, SMB 1.0 y analiza fallas con EMA IA."));
+        }
+        _ => {
+            lines.push(Line::from(Span::styled(
+                "Reparación Rápida de Windows (1 clic)",
+                Style::default().fg(OK).bold(),
+            )));
+            lines.push(Line::raw(""));
+            lines.push(Line::raw("  + Limpia trabajos trabados y reinicia la Cola de impresión."));
+            lines.push(Line::raw("  + Restablece caché DNS, Winsock y pila TCP/IP."));
+            lines.push(Line::raw("  + Ejecuta SFC /scannow y DISM RestoreHealth con progreso en vivo."));
         }
     }
 

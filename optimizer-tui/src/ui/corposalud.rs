@@ -2,7 +2,7 @@ use super::{render_scrollable_paragraph, split_responsive, ACCENT, BAD, MUTED, O
 use crate::app::App;
 use crate::modules::corposalud::CheckStatus;
 use ratatui::prelude::*;
-use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap};
+use ratatui::widgets::{Block, Borders, Gauge, List, ListItem, ListState, Paragraph, Wrap};
 
 fn titled(title: &str) -> Block<'static> {
     Block::default()
@@ -21,14 +21,34 @@ fn status_color(status: CheckStatus) -> Color {
 
 pub fn draw_corposalud(f: &mut Frame, area: Rect, app: &App) {
     if app.corpo_loading {
+        if app.corpo_progress_total > 0 {
+            let [gauge_area, log_area] = Layout::vertical([
+                Constraint::Length(3),
+                Constraint::Min(6),
+            ])
+            .areas(area);
+
+            let done = app.corpo_progress_done.min(app.corpo_progress_total);
+            let total = app.corpo_progress_total.max(1);
+            let gauge = Gauge::default()
+                .block(titled("Despliegue CORPOSALUD en curso (no cierres EMA)"))
+                .gauge_style(Style::default().fg(ACCENT).bg(Color::Black))
+                .ratio(done as f64 / total as f64)
+                .label(format!("{done} de {total} pasos"));
+            f.render_widget(gauge, gauge_area);
+
+            super::optimizer::draw_activity_tray(f, log_area, &app.corpo_activity_log);
+            return;
+        }
+
         let lines = vec![
             Line::from(Span::styled(
-                "Ejecutando auditoría / despliegue Zero-Touch de CORPOSALUD...",
+                "Auditando estación CORPOSALUD...",
                 Style::default().fg(WARN).bold(),
             )),
             Line::raw(""),
             Line::from(Span::styled(
-                "Procesando .NET 3.5, Oracle 10g, Centura 1.5/2.1, SQL.INI, tnsnames.ora, fuentes, OCI32 y SMB 1.0 (puede tardar unos minutos)...",
+                "Revisando .NET 3.5, Oracle 10g, NLS_LANG (WOW6432Node), Centura 1.5/2.1, OCI32, SMB 1.0 y red...",
                 Style::default().fg(MUTED),
             )),
         ];

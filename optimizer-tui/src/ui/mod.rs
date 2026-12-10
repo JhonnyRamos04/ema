@@ -7,6 +7,7 @@ pub mod history;
 pub mod optimizer;
 pub mod printers;
 pub mod processes;
+pub mod repair;
 pub mod startup;
 
 use crate::app::{App, Screen};
@@ -148,6 +149,7 @@ pub fn draw(f: &mut Frame, app: &App) {
         Screen::PrinterRunning => printers::draw_running(f, body, app),
         Screen::PrinterDone => printers::draw_done(f, body, app),
         Screen::Corposalud => corposalud::draw_corposalud(f, body, app),
+        Screen::Repair => repair::draw_repair(f, body, app),
     }
 
     draw_footer(f, footer, app);
@@ -190,7 +192,14 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
             Screen::Custom => vec![(nav, "mover"), (space, "marcar"), ("R", "verificar"), ("Enter", "seguir"), ("Esc", "volver")],
             Screen::Confirm => vec![("Enter", "EMPEZAR"), (nav, "scroll"), ("Esc", "volver")],
             Screen::Running | Screen::PrinterRunning => vec![("", "Trabajando... no apagues la PC")],
-            Screen::Done | Screen::PrinterDone => vec![(nav, "scroll"), ("Enter", "menú"), ("Q", "salir")],
+            Screen::Done => vec![(nav, "scroll"), ("Enter", "menú"), ("Q", "salir")],
+            Screen::PrinterDone => {
+                if app.printer_cfg.mode == crate::modules::network_printers::PrinterMode::PrepareServer {
+                    vec![(nav, "scroll"), ("Enter", "menú"), ("Q", "salir")]
+                } else {
+                    vec![("P", "página prueba"), ("Enter", "menú"), ("Q", "salir")]
+                }
+            }
             Screen::Startup => vec![(nav, "mover"), (space, "activar"), ("Enter", "aplicar"), ("Esc", "menú")],
             Screen::Diagnostics => vec![(nav, "scroll"), ("G", "IA"), ("R", "re-escanear"), ("Esc", "menú")],
             Screen::Disks => vec![(nav, "disco"), (scroll, "SMART"), ("G", "IA"), ("R", "re-escanear"), ("Esc", "menú")],
@@ -225,21 +234,36 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
             }
             Screen::PrinterMode => vec![(nav, "elegir"), ("Enter", "seguir"), (scroll, "guía"), ("Esc", "menú")],
             Screen::PrinterForm => {
-                if app.driver_picker_open {
-                    vec![(nav, "elegir"), ("Enter", "usar driver"), ("Esc", "volver")]
+                if app.driver_picker_open || app.share_picker_open {
+                    vec![(nav, "elegir"), ("Enter", "seleccionar"), ("Esc", "volver")]
+                } else if app.printer_cfg.mode == crate::modules::network_printers::PrinterMode::ConnectShared {
+                    vec![("Tab", "campo"), ("F3", "buscar red"), ("F2", "drivers"), ("Enter", "seguir"), ("Esc", "volver")]
                 } else {
-                    vec![("Tab", "campo"), ("F2", "drivers"), (space, "modo"), ("Enter", "revisar"), ("Esc", "volver")]
+                    vec![("Tab", "campo"), ("F2", "drivers"), ("Enter", "revisar"), ("Esc", "volver")]
                 }
             }
             Screen::PrinterConfirm => vec![("Enter", "APLICAR"), (nav, "scroll"), ("Esc", "editar")],
-            Screen::Corposalud => vec![
-                (nav, "ítem"),
-                ("D", "desplegar"),
-                ("A", "auto-fix"),
-                ("G", "IA"),
-                ("R", "scan"),
-                ("Esc", "menú"),
-            ],
+            Screen::Corposalud => {
+                if app.corpo_loading {
+                    vec![("", "Ejecutando tareas CORPOSALUD... espera a que termine")]
+                } else {
+                    vec![
+                        (nav, "ítem"),
+                        ("D", "desplegar"),
+                        ("A", "auto-fix"),
+                        ("G", "IA"),
+                        ("R", "scan"),
+                        ("Esc", "menú"),
+                    ]
+                }
+            }
+            Screen::Repair => {
+                if app.repair_running {
+                    vec![("", "Reparando Windows... no apagues la PC")]
+                } else {
+                    vec![(nav, "mover"), (space, "marcar"), ("Enter", "REPARAR"), ("Esc", "menú")]
+                }
+            }
         };
         let sep = if compact { " " } else { "  " };
         let mut spans = vec![Span::raw(" ")];
@@ -377,5 +401,19 @@ mod tests {
         assert!(custom_frame.contains("Estado en Windows:"));
         assert!(custom_frame.contains("[OK]"));
         assert!(custom_frame.contains("Widgets y clima"));
+
+        app.screen = Screen::Repair;
+        let repair_frame = render_to_string(&app, 80, 24);
+        assert!(repair_frame.contains("Reparación Rápida"));
+        assert!(repair_frame.contains("Cola de Impresión"));
+
+        app.screen = Screen::Corposalud;
+        app.corpo_loading = true;
+        app.corpo_progress_done = 2;
+        app.corpo_progress_total = 10;
+        app.corpo_activity_log.push("[OK] .NET 3.5".into());
+        let corpo_prog = render_to_string(&app, 80, 24);
+        assert!(corpo_prog.contains("2 de 10 pasos"));
+        assert!(corpo_prog.contains(".NET 3.5"));
     }
 }

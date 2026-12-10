@@ -7,6 +7,7 @@ use crate::modules::hardware::{self, DiagnosticReport};
 use crate::modules::network_printers::{self, PrinterConfig, PrinterMode, PrinterStep};
 use crate::modules::os_detect::OsInfo;
 use crate::modules::processes::{self, ProcessEntry, RiskLevel};
+use crate::modules::repair::{self, RepairTask};
 use crate::modules::startup::{self, StartupApp};
 use crate::modules::tweaks::{self, Profile, Tweak, TweakLiveState};
 use crate::modules::virustotal::{
@@ -110,6 +111,7 @@ pub enum Screen {
     PrinterRunning,
     PrinterDone,
     Corposalud,
+    Repair,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -162,7 +164,7 @@ impl PrinterField {
                 "Dirección IP fija de la impresora en la red local."
             }
             (PrinterField::Target, _) => {
-                "Nombre o IP de la PC principal seguido del nombre compartido de la impresora."
+                "Nombre o IP del servidor y nombre compartido (o escribe solo la IP y presiona F3 para descubrir impresoras)."
             }
             (PrinterField::LocalPortBypass, _) => {
                 "Actívalo con Espacio cuando la PC principal es Windows 10 (64 bits) y esta PC es Windows 7 (32 bits), o si Windows da error al bajar el driver por red."
@@ -214,12 +216,24 @@ enum PrinterProgressMsg {
 }
 
 enum CorpoWorkerMsg {
+    Progress {
+        done: usize,
+        total: usize,
+        line: String,
+    },
     Report(CorpoReport),
     ActionDone {
         label: String,
         results: Vec<CorpoActionResult>,
         refreshed: CorpoReport,
     },
+}
+
+enum RepairWorkerMsg {
+    Log(String),
+    StepStarted(usize),
+    StepFinished(usize, Result<Vec<String>, String>),
+    Finished,
 }
 
 #[derive(Debug, Default)]
@@ -331,10 +345,23 @@ pub struct App {
     pub installed_drivers: Vec<String>,
     pub driver_picker_open: bool,
     pub driver_picker_cursor: usize,
+    pub discovered_shares: Vec<String>,
+    pub share_picker_open: bool,
+    pub share_picker_cursor: usize,
     pub corpo_loading: bool,
+    pub corpo_progress_done: usize,
+    pub corpo_progress_total: usize,
+    pub corpo_activity_log: Vec<String>,
     pub corpo_report: Option<CorpoReport>,
     pub corpo_cursor: usize,
     pub corpo_last_actions: Vec<CorpoActionResult>,
+    pub repair_tasks: Vec<RepairTask>,
+    pub repair_selected: Vec<bool>,
+    pub repair_cursor: usize,
+    pub repair_running: bool,
+    pub repair_plan: Vec<usize>,
+    pub repair_statuses: Vec<StepStatus>,
+    pub repair_log: Vec<String>,
     pub detail_scroll: u16,
     pub should_quit: bool,
     rx: Option<Receiver<ProgressMsg>>,
@@ -344,6 +371,7 @@ pub struct App {
     diag_rx: Option<Receiver<DiagnosticReport>>,
     disks_rx: Option<Receiver<DiskReport>>,
     corpo_rx: Option<Receiver<CorpoWorkerMsg>>,
+    repair_rx: Option<Receiver<RepairWorkerMsg>>,
     proc_rx: Option<Receiver<Vec<ProcessEntry>>>,
     vt_rx: Option<Receiver<VtScanMsg>>,
     vt_cancel: Option<Arc<AtomicBool>>,
@@ -354,6 +382,9 @@ impl App {
         let tweaks = tweaks::catalog_for(os.version);
         let tweak_states = vec![None; tweaks.len()];
         let selected = tweaks::default_selection(&tweaks, Profile::Recommended);
+        let repair_tasks = repair::catalog_for(os.version);
+        let repair_selected = vec![false; repair_tasks.len()];
+        let repair_statuses = vec![StepStatus::Pending; repair_tasks.len()];
         Self {
             os,
             is_admin,
@@ -404,10 +435,23 @@ impl App {
             installed_drivers: Vec::new(),
             driver_picker_open: false,
             driver_picker_cursor: 0,
+            discovered_shares: Vec::new(),
+            share_picker_open: false,
+            share_picker_cursor: 0,
             corpo_loading: false,
+            corpo_progress_done: 0,
+            corpo_progress_total: 0,
+            corpo_activity_log: Vec::new(),
             corpo_report: None,
             corpo_cursor: 0,
             corpo_last_actions: Vec::new(),
+            repair_tasks,
+            repair_selected,
+            repair_cursor: 0,
+            repair_running: false,
+            repair_plan: Vec::new(),
+            repair_statuses,
+            repair_log: Vec::new(),
             detail_scroll: 0,
             should_quit: false,
             rx: None,
@@ -417,6 +461,7 @@ impl App {
             diag_rx: None,
             disks_rx: None,
             corpo_rx: None,
+            repair_rx: None,
             proc_rx: None,
             vt_rx: None,
             vt_cancel: None,
@@ -534,12 +579,38 @@ impl App {
             Screen::Custom => self.on_key_custom(key.code),
             Screen::Confirm => self.on_key_confirm(key.code),
             Screen::Running | Screen::PrinterRunning => {} // Never interrupt active mutations.
-            Screen::Done | Screen::PrinterDone => match key.code {
+            Screen::Done => match key.code {
                 KeyCode::Up | KeyCode::Char('k') => {
                     self.detail_scroll = self.detail_scroll.saturating_sub(1);
                 }
                 KeyCode::Down | KeyCode::Char('j') => {
                     self.detail_scroll = self.detail_scroll.saturating_add(1);
+                }
+                KeyCode::Enter | KeyCode::Esc => self.screen = Screen::MainMenu,
+                KeyCode::Char('q') => self.should_quit = true,
+                _ => {}
+            },
+            Screen::PrinterDone => match key.code {
+                KeyCode::Up | KeyCode::Char('k') => {
+                    self.detail_scroll = self.detail_scroll.saturating_sub(1);
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    self.detail_scroll = self.detail_scroll.saturating_add(1);
+                }
+                KeyCode::Char('p') | KeyCode::Char('P')
+                    if self.printer_cfg.mode != PrinterMode::PrepareServer =>
+                {
+                    let target = if self.printer_cfg.mode == PrinterMode::ConnectTcpIp
+                        || self.printer_cfg.use_local_port_bypass
+                    {
+                        self.printer_cfg.printer_name.clone()
+                    } else {
+                        self.printer_cfg.target.clone()
+                    };
+                    match network_printers::send_test_page(&target, self.dry_run) {
+                        Ok(msg) => self.notice = Some(msg),
+                        Err(err) => self.notice = Some(err),
+                    }
                 }
                 KeyCode::Enter | KeyCode::Esc => self.screen = Screen::MainMenu,
                 KeyCode::Char('q') => self.should_quit = true,
@@ -555,6 +626,7 @@ impl App {
             Screen::PrinterForm => self.on_key_printer_form(key.code),
             Screen::PrinterConfirm => self.on_key_printer_confirm(key.code),
             Screen::Corposalud => self.on_key_corposalud(key.code),
+            Screen::Repair => self.on_key_repair(key.code),
         }
 
         if self.screen != prev_screen {
@@ -563,7 +635,7 @@ impl App {
     }
 
     fn on_key_main_menu(&mut self, code: KeyCode) {
-        const ITEMS: usize = 9;
+        const ITEMS: usize = 10;
         match code {
             KeyCode::Up | KeyCode::Char('k') => self.menu_index = (self.menu_index + ITEMS - 1) % ITEMS,
             KeyCode::Down | KeyCode::Char('j') => self.menu_index = (self.menu_index + 1) % ITEMS,
@@ -576,6 +648,7 @@ impl App {
             KeyCode::Char('7') => self.menu_index = 6,
             KeyCode::Char('8') => self.menu_index = 7,
             KeyCode::Char('9') => self.menu_index = 8,
+            KeyCode::Char('0') => self.menu_index = 9,
             KeyCode::Enter => match self.menu_index {
                 0 => {
                     self.screen = Screen::Home;
@@ -610,9 +683,13 @@ impl App {
                     self.history_cursor = 0;
                     self.screen = Screen::History;
                 }
-                _ => {
+                8 => {
                     self.screen = Screen::Corposalud;
                     self.start_corposalud_scan();
+                }
+                _ => {
+                    self.repair_cursor = 0;
+                    self.screen = Screen::Repair;
                 }
             },
             KeyCode::Esc | KeyCode::Char('q') => self.should_quit = true,
@@ -1800,11 +1877,50 @@ impl App {
             return;
         }
 
+        if self.share_picker_open {
+            let len = self.discovered_shares.len();
+            match code {
+                KeyCode::Up | KeyCode::Char('k') if len > 0 => {
+                    self.share_picker_cursor = (self.share_picker_cursor + len - 1) % len;
+                }
+                KeyCode::Down | KeyCode::Char('j') if len > 0 => {
+                    self.share_picker_cursor = (self.share_picker_cursor + 1) % len;
+                }
+                KeyCode::Enter if len > 0 => {
+                    if let Some(unc) = self.discovered_shares.get(self.share_picker_cursor) {
+                        self.printer_cfg.target = unc.clone();
+                        if self.printer_cfg.printer_name.trim().is_empty() {
+                            if let Some(share) = unc.rsplit('\\').next() {
+                                self.printer_cfg.printer_name = share.replace('_', " ");
+                            }
+                        }
+                        self.notice = Some(format!("Impresora seleccionada: {unc}"));
+                    }
+                    self.share_picker_open = false;
+                }
+                KeyCode::Esc | KeyCode::F(3) => {
+                    self.share_picker_open = false;
+                }
+                _ => {}
+            }
+            return;
+        }
+
         let fields = self.printer_fields();
         let len = fields.len();
         let current = fields[self.printer_field_index];
 
         match code {
+            KeyCode::F(3) if self.printer_cfg.mode == PrinterMode::ConnectShared => {
+                match network_printers::discover_shared_printers(&self.printer_cfg.target, self.dry_run) {
+                    Ok(shares) => {
+                        self.discovered_shares = shares;
+                        self.share_picker_cursor = 0;
+                        self.share_picker_open = true;
+                    }
+                    Err(msg) => self.notice = Some(msg),
+                }
+            }
             KeyCode::F(2) => {
                 if self.installed_drivers.is_empty() {
                     self.installed_drivers = network_printers::list_installed_drivers(self.dry_run);
@@ -1940,10 +2056,25 @@ impl App {
             return;
         }
         self.corpo_loading = true;
+        self.corpo_progress_done = 0;
+        self.corpo_progress_total = 7;
+        self.corpo_activity_log.clear();
         let dry_run = self.dry_run;
         let (tx, rx) = mpsc::channel();
         thread::spawn(move || {
-            let results = corposalud::apply_auto_fixes(dry_run);
+            let tx_log = tx.clone();
+            let results = corposalud::apply_auto_fixes_with_log(dry_run, |done, total, line| {
+                let _ = tx_log.send(CorpoWorkerMsg::Progress {
+                    done,
+                    total,
+                    line: line.to_string(),
+                });
+            });
+            let _ = tx.send(CorpoWorkerMsg::Progress {
+                done: 7,
+                total: 7,
+                line: "[..] Re-auditando estación CORPOSALUD...".into(),
+            });
             let refreshed = corposalud::inspect_corposalud(dry_run);
             let _ = tx.send(CorpoWorkerMsg::ActionDone {
                 label: "CORPOSALUD: Auto-configuración Windows".into(),
@@ -1975,10 +2106,26 @@ impl App {
             return;
         };
         self.corpo_loading = true;
+        self.corpo_progress_done = 0;
+        self.corpo_progress_total = 1;
+        self.corpo_activity_log.clear();
         let dry_run = self.dry_run;
         let (tx, rx) = mpsc::channel();
         thread::spawn(move || {
-            let results = corposalud::deploy_zero_touch_package(&pkg, dry_run);
+            let tx_log = tx.clone();
+            let results =
+                corposalud::deploy_zero_touch_package_with_log(&pkg, dry_run, |done, total, line| {
+                    let _ = tx_log.send(CorpoWorkerMsg::Progress {
+                        done,
+                        total,
+                        line: line.to_string(),
+                    });
+                });
+            let _ = tx.send(CorpoWorkerMsg::Progress {
+                done: 1,
+                total: 1,
+                line: "[..] Re-auditando estación CORPOSALUD...".into(),
+            });
             let refreshed = corposalud::inspect_corposalud(dry_run);
             let _ = tx.send(CorpoWorkerMsg::ActionDone {
                 label: "CORPOSALUD: Despliegue Zero-Touch".into(),
@@ -1987,6 +2134,103 @@ impl App {
             });
         });
         self.corpo_rx = Some(rx);
+    }
+
+    fn on_key_repair(&mut self, code: KeyCode) {
+        if self.repair_running {
+            return;
+        }
+        let len = self.repair_tasks.len();
+        match code {
+            KeyCode::Up | KeyCode::Char('k') if len > 0 => {
+                self.repair_cursor = (self.repair_cursor + len - 1) % len;
+                self.detail_scroll = 0;
+            }
+            KeyCode::Down | KeyCode::Char('j') if len > 0 => {
+                self.repair_cursor = (self.repair_cursor + 1) % len;
+                self.detail_scroll = 0;
+            }
+            KeyCode::Char(' ') if len > 0 => {
+                self.repair_selected[self.repair_cursor] = !self.repair_selected[self.repair_cursor];
+            }
+            KeyCode::Enter => {
+                if !self.can_apply() {
+                    self.notice = Some(
+                        "Se necesitan permisos de administrador para ejecutar reparaciones.".into(),
+                    );
+                    return;
+                }
+                let plan: Vec<usize> = self
+                    .repair_selected
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, on)| **on)
+                    .map(|(i, _)| i)
+                    .collect();
+                if plan.is_empty() {
+                    self.notice = Some("Marca al menos una reparación con la barra espaciadora.".into());
+                    return;
+                }
+                self.start_repair_run(plan);
+            }
+            KeyCode::Esc | KeyCode::Char('q') => self.screen = Screen::MainMenu,
+            _ => {}
+        }
+    }
+
+    fn start_repair_run(&mut self, plan: Vec<usize>) {
+        self.repair_running = true;
+        self.repair_plan = plan.clone();
+        self.repair_log.clear();
+        for &idx in &plan {
+            if let Some(st) = self.repair_statuses.get_mut(idx) {
+                *st = StepStatus::Pending;
+            }
+        }
+        let jobs: Vec<(usize, RepairTask)> = plan
+            .into_iter()
+            .map(|idx| (idx, self.repair_tasks[idx].clone()))
+            .collect();
+        let os_caption = self.os.raw_caption.clone();
+        let dry_run = self.dry_run;
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let mut audit_steps = Vec::new();
+            for (idx, task) in jobs {
+                let _ = tx.send(RepairWorkerMsg::StepStarted(idx));
+                let tx_log = tx.clone();
+                let res = repair::run_repair_with_log(&task, dry_run, |line| {
+                    let _ = tx_log.send(RepairWorkerMsg::Log(line.to_string()));
+                });
+                match &res {
+                    Ok(lines) => audit_steps.push(AuditStepEntry {
+                        id: task.id.into(),
+                        title: task.title.into(),
+                        status: "ok".into(),
+                        details: lines.clone(),
+                    }),
+                    Err(e) => audit_steps.push(AuditStepEntry {
+                        id: task.id.into(),
+                        title: task.title.into(),
+                        status: "failed".into(),
+                        details: vec![e.clone()],
+                    }),
+                }
+                let _ = tx.send(RepairWorkerMsg::StepFinished(idx, res));
+            }
+            let report = AuditReport {
+                timestamp_unix: now_unix(),
+                timestamp_text: String::new(),
+                detected_os: os_caption,
+                profile_used: "Reparación Rápida".into(),
+                dry_run,
+                restore_point_status: "Mantenimiento nativo Windows".into(),
+                steps: audit_steps,
+            };
+            let _ = write_audit_report(&report);
+            let _ = tx.send(RepairWorkerMsg::Finished);
+        });
+        self.repair_rx = Some(rx);
     }
 
     fn on_key_corposalud(&mut self, code: KeyCode) {
@@ -2445,54 +2689,121 @@ impl App {
         }
 
         if let Some(rx) = &self.corpo_rx {
-            match rx.try_recv() {
-                Ok(CorpoWorkerMsg::Report(rep)) => {
-                    self.corpo_report = Some(rep);
-                    self.corpo_loading = false;
-                    self.corpo_rx = None;
+            let mut clear_rx = false;
+            loop {
+                match rx.try_recv() {
+                    Ok(CorpoWorkerMsg::Progress { done, total, line }) => {
+                        self.corpo_progress_done = done;
+                        self.corpo_progress_total = total;
+                        self.corpo_activity_log.push(line);
+                    }
+                    Ok(CorpoWorkerMsg::Report(rep)) => {
+                        self.corpo_report = Some(rep);
+                        self.corpo_loading = false;
+                        self.corpo_progress_done = 0;
+                        self.corpo_progress_total = 0;
+                        clear_rx = true;
+                        break;
+                    }
+                    Ok(CorpoWorkerMsg::ActionDone {
+                        label,
+                        results,
+                        refreshed,
+                    }) => {
+                        let ok_n = results.iter().filter(|r| r.ok).count();
+                        let err_n = results.len().saturating_sub(ok_n);
+                        let steps: Vec<AuditStepEntry> = results
+                            .iter()
+                            .enumerate()
+                            .map(|(i, r)| AuditStepEntry {
+                                id: format!("corpo_{i}"),
+                                title: r.title.clone(),
+                                status: if r.ok { "ok".into() } else { "failed".into() },
+                                details: vec![r.detail.clone()],
+                            })
+                            .collect();
+                        let audit = AuditReport {
+                            timestamp_unix: now_unix(),
+                            timestamp_text: String::new(),
+                            detected_os: self.os.raw_caption.clone(),
+                            profile_used: label,
+                            dry_run: self.dry_run,
+                            restore_point_status: "Cambios reversibles (.bak / registro)".into(),
+                            steps,
+                        };
+                        let _ = write_audit_report(&audit);
+                        self.corpo_last_actions = results;
+                        self.corpo_report = Some(refreshed);
+                        self.corpo_loading = false;
+                        self.corpo_progress_done = 0;
+                        self.corpo_progress_total = 0;
+                        clear_rx = true;
+                        self.notice = Some(if err_n == 0 {
+                            format!("CORPOSALUD listo: {ok_n} pasos OK (re-escaneado).")
+                        } else {
+                            format!("CORPOSALUD: {ok_n} OK, {err_n} con error. Revisa el detalle.")
+                        });
+                        break;
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        self.corpo_loading = false;
+                        self.corpo_progress_done = 0;
+                        self.corpo_progress_total = 0;
+                        clear_rx = true;
+                        break;
+                    }
                 }
-                Ok(CorpoWorkerMsg::ActionDone {
-                    label,
-                    results,
-                    refreshed,
-                }) => {
-                    let ok_n = results.iter().filter(|r| r.ok).count();
-                    let err_n = results.len().saturating_sub(ok_n);
-                    let steps: Vec<AuditStepEntry> = results
-                        .iter()
-                        .enumerate()
-                        .map(|(i, r)| AuditStepEntry {
-                            id: format!("corpo_{i}"),
-                            title: r.title.clone(),
-                            status: if r.ok { "ok".into() } else { "failed".into() },
-                            details: vec![r.detail.clone()],
-                        })
-                        .collect();
-                    let audit = AuditReport {
-                        timestamp_unix: now_unix(),
-                        timestamp_text: String::new(),
-                        detected_os: self.os.raw_caption.clone(),
-                        profile_used: label,
-                        dry_run: self.dry_run,
-                        restore_point_status: "Cambios reversibles (.bak / registro)".into(),
-                        steps,
-                    };
-                    let _ = write_audit_report(&audit);
-                    self.corpo_last_actions = results;
-                    self.corpo_report = Some(refreshed);
-                    self.corpo_loading = false;
-                    self.corpo_rx = None;
-                    self.notice = Some(if err_n == 0 {
-                        format!("CORPOSALUD listo: {ok_n} pasos OK (re-escaneado).")
-                    } else {
-                        format!("CORPOSALUD: {ok_n} OK, {err_n} con error. Revisa el detalle.")
-                    });
+            }
+            if clear_rx {
+                self.corpo_rx = None;
+            }
+        }
+
+        if let Some(rx) = &self.repair_rx {
+            let mut done = false;
+            loop {
+                match rx.try_recv() {
+                    Ok(RepairWorkerMsg::Log(line)) => self.repair_log.push(line),
+                    Ok(RepairWorkerMsg::StepStarted(idx)) => {
+                        if let Some(st) = self.repair_statuses.get_mut(idx) {
+                            *st = StepStatus::Running;
+                        }
+                    }
+                    Ok(RepairWorkerMsg::StepFinished(idx, res)) => {
+                        if let Some(st) = self.repair_statuses.get_mut(idx) {
+                            *st = match res {
+                                Ok(_) => StepStatus::Ok,
+                                Err(e) => StepStatus::Failed(e),
+                            };
+                        }
+                    }
+                    Ok(RepairWorkerMsg::Finished) => {
+                        self.repair_running = false;
+                        let ok = self
+                            .repair_plan
+                            .iter()
+                            .filter(|&&i| matches!(self.repair_statuses.get(i), Some(StepStatus::Ok)))
+                            .count();
+                        let fail = self.repair_plan.len().saturating_sub(ok);
+                        self.notice = Some(if fail == 0 {
+                            format!("Reparación completa: {ok} tareas OK (guardado en historial).")
+                        } else {
+                            format!("Reparación terminada: {ok} OK, {fail} con error.")
+                        });
+                        done = true;
+                        break;
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        self.repair_running = false;
+                        done = true;
+                        break;
+                    }
                 }
-                Err(TryRecvError::Empty) => {}
-                Err(TryRecvError::Disconnected) => {
-                    self.corpo_loading = false;
-                    self.corpo_rx = None;
-                }
+            }
+            if done {
+                self.repair_rx = None;
             }
         }
     }

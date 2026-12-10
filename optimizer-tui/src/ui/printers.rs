@@ -113,6 +113,10 @@ pub fn draw_form(f: &mut Frame, area: Rect, app: &App) {
         draw_driver_picker(f, area, app);
         return;
     }
+    if app.share_picker_open {
+        draw_share_picker(f, area, app);
+        return;
+    }
 
     let [left, right] = split_responsive(area, 60, 62);
 
@@ -247,6 +251,47 @@ fn draw_driver_picker(f: &mut Frame, area: Rect, app: &App) {
     render_scrollable_paragraph(f, right, "Ayuda de drivers", info, app.detail_scroll);
 }
 
+fn draw_share_picker(f: &mut Frame, area: Rect, app: &App) {
+    let [left, right] = split_responsive(area, 62, 60);
+
+    let items: Vec<ListItem> = app
+        .discovered_shares
+        .iter()
+        .map(|unc| {
+            ListItem::new(Line::from(vec![
+                Span::styled("[RED] ", Style::default().fg(OK).bold()),
+                Span::raw(unc.clone()),
+            ]))
+        })
+        .collect();
+
+    let list = List::new(items)
+        .block(titled(&format!(
+            "Impresoras compartidas encontradas ({})",
+            app.discovered_shares.len()
+        )))
+        .highlight_style(Style::default().fg(ACCENT).add_modifier(Modifier::REVERSED))
+        .highlight_symbol("> ");
+    let mut state = ListState::default().with_selected(Some(app.share_picker_cursor));
+    f.render_stateful_widget(list, left, &mut state);
+
+    let info = vec![
+        Line::from(Span::styled(
+            "Impresoras detectadas en el servidor",
+            Style::default().fg(OK).bold(),
+        )),
+        Line::raw(""),
+        Line::raw("Elige la impresora con ↑/↓ y presiona Enter."),
+        Line::raw("EMA completará automáticamente la ruta UNC y sugerirá el nombre local."),
+        Line::raw(""),
+        Line::from(Span::styled(
+            "Enter: seleccionar | Esc: volver",
+            Style::default().fg(WARN),
+        )),
+    ];
+    render_scrollable_paragraph(f, right, "Ayuda", info, app.detail_scroll);
+}
+
 pub fn draw_confirm(f: &mut Frame, area: Rect, app: &App) {
     let plan = crate::modules::network_printers::build_plan(&app.printer_cfg);
     let mut lines = vec![
@@ -378,9 +423,11 @@ pub fn draw_done(f: &mut Frame, area: Rect, app: &App) {
             "Ahora ya puedes conectar las PCs con Windows 7/10/11 a la impresora compartida.",
         ));
     } else {
-        lines.push(Line::raw(
-            "Prueba imprimir una página de prueba desde Dispositivos e impresoras.",
-        ));
+        lines.push(Line::from(vec![
+            Span::raw("Presiona "),
+            Span::styled(" P ", Style::default().fg(Color::Black).bg(OK).bold()),
+            Span::raw(" para enviar una página de prueba ahora mismo, o Enter para volver al menú."),
+        ]));
     }
 
     if let Some(path) = &run.audit_path {

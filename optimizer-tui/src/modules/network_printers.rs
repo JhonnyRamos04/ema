@@ -907,9 +907,139 @@ pub fn list_installed_drivers(dry_run: bool) -> Vec<String> {
     prioritize_drivers(found)
 }
 
+/// Parses `net view \\server` output (English & Spanish) and returns shared printer names.
+pub fn parse_net_view_printers(stdout: &str) -> Vec<String> {
+    let mut printers = Vec::new();
+    for raw in stdout.lines() {
+        let line = raw.trim();
+        if line.is_empty()
+            || line.starts_with('-')
+            || line.to_ascii_lowercase().starts_with("share name")
+            || line.to_ascii_lowercase().starts_with("nombre de recurso")
+            || line.to_ascii_lowercase().starts_with("the command completed")
+            || line.to_ascii_lowercase().starts_with("se ha completado")
+        {
+            continue;
+        }
+        // Match lines where the Type column is "Print" (EN) or "Impresora" / "Imp." (ES).
+        // Split on 2+ spaces to preserve share names that contain single spaces.
+        let cols: Vec<&str> = line
+            .split("  ")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if cols.len() >= 2 {
+            let kind = cols[1].to_ascii_lowercase();
+            if kind == "print" || kind.starts_with("impresora") || kind == "imp." {
+                printers.push(cols[0].to_string());
+            }
+        }
+    }
+    printers
+}
+
+/// Normalizes `"192.168.1.10"`, `"\\192.168.1.10"`, or `"\\192.168.1.10\HP"` into `"\\192.168.1.10"`.
+pub fn normalize_server_prefix(input: &str) -> Option<String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let bare = trimmed.trim_start_matches('\\');
+    let host = bare.split('\\').next()?.trim();
+    if host.is_empty() {
+        None
+    } else {
+        Some(format!(r"\\{host}"))
+    }
+}
+
+/// Discovers shared printers exposed by a server via `net view \\<server>`.
+/// Returns full UNC paths (`\\server\ShareName`).
+pub fn discover_shared_printers(server_or_unc: &str, dry_run: bool) -> Result<Vec<String>, String> {
+    let Some(server) = normalize_server_prefix(server_or_unc) else {
+        return Err("Escribe primero la IP o nombre del servidor (ej: 192.168.1.10) y presiona F3.".into());
+    };
+
+    if dry_run || !cfg!(target_os = "windows") {
+        return Ok(vec![
+            format!(r"{server}\HP_Oficina"),
+            format!(r"{server}\Epson_Contabilidad"),
+            format!(r"{server}\Ricoh_Piso2"),
+        ]);
+    }
+
+    let out = registry::hidden_command(registry::system_tool("net.exe"))
+        .args(["view", &server])
+        .output()
+        .map_err(|e| format!("No se pudo ejecutar net view: {e}"))?;
+
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        return Err(format!(
+            "No se pudo listar {server} (si pide clave, llena Usuario/Contraseña primero): {stderr} {stdout}"
+        ));
+    }
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let shares = parse_net_view_printers(&stdout);
+    if shares.is_empty() {
+        Err(format!("No se encontraron impresoras compartidas en {server}."))
+    } else {
+        Ok(shares.into_iter().map(|s| format!(r"{server}\{s}")).collect())
+    }
+}
+
+/// Sends a standard Windows Test Page to a connected printer (local name or UNC path).
+pub fn send_test_page(printer_target: &str, dry_run: bool) -> Result<String, String> {
+    let target = printer_target.trim();
+    if target.is_empty() {
+        return Err("No hay nombre o ruta de impresora para enviar la página de prueba.".into());
+    }
+    let preview = format!("rundll32 printui.dll,PrintUIEntry /k /n \"{target}\"");
+    if dry_run || !cfg!(target_os = "windows") {
+        return Ok(format!("[SIMULADO] {preview}"));
+    }
+
+    let out = registry::hidden_command(registry::system_tool("rundll32.exe"))
+        .args(["printui.dll,PrintUIEntry", "/k", "/n", target])
+        .output()
+        .map_err(|e| format!("No se pudo ejecutar printui.dll: {e}"))?;
+
+    if out.status.success() {
+        Ok(format!("Página de prueba enviada a '{target}'."))
+    } else {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        Err(format!("No se pudo enviar página de prueba a '{target}': {stderr}"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_net_view_printers_in_english_and_spanish() {
+        let sample = "\
+Shared resources at \\\\192.168.1.10\n\
+\n\
+Share name        Type       Used as  Comment\n\
+-------------------------------------------------------------------------------\n\
+Documentos        Disk                Carpeta compartida\n\
+HP_Oficina        Print               HP LaserJet\n\
+Epson Caja        Impresora           EPSON L3110\n\
+The command completed successfully.\n";
+        let found = parse_net_view_printers(sample);
+        assert_eq!(found, vec!["HP_Oficina", "Epson Caja"]);
+        assert_eq!(
+            normalize_server_prefix("192.168.1.10").as_deref(),
+            Some(r"\\192.168.1.10")
+        );
+        assert_eq!(
+            normalize_server_prefix(r"\\192.168.1.10\HP").as_deref(),
+            Some(r"\\192.168.1.10")
+        );
+    }
 
     #[test]
     fn validates_unc_and_ipv4() {
