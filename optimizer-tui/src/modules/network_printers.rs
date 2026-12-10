@@ -133,11 +133,14 @@ pub fn validate_config(cfg: &PrinterConfig) -> Result<(), String> {
                 if cfg.printer_name.trim().is_empty() {
                     return Err("En modo compatible (Puerto Local) escribe un nombre para la impresora.".into());
                 }
-                if inf.is_empty() || model.is_empty() {
+                if model.is_empty() {
                     return Err(
-                        "En modo compatible necesitas la ruta al .inf y el nombre exacto del modelo."
+                        "En modo compatible elige un driver (F2) o escribe el nombre del modelo."
                             .into(),
                     );
+                }
+                if !inf.is_empty() && !inf.to_lowercase().ends_with(".inf") {
+                    return Err("La ruta del driver debe terminar en .inf (o déjala vacía para usar un driver ya instalado).".into());
                 }
             }
         }
@@ -148,8 +151,11 @@ pub fn validate_config(cfg: &PrinterConfig) -> Result<(), String> {
             if cfg.printer_name.trim().is_empty() {
                 return Err("Escribe un nombre para la impresora.".into());
             }
-            if inf.is_empty() || model.is_empty() {
-                return Err("Para TCP/IP indica la ruta al archivo .inf y el nombre del modelo.".into());
+            if model.is_empty() {
+                return Err("Para TCP/IP elige un driver (F2) o escribe el nombre del modelo.".into());
+            }
+            if !inf.is_empty() && !inf.to_lowercase().ends_with(".inf") {
+                return Err("La ruta del driver debe terminar en .inf (o déjala vacía para usar un driver ya instalado).".into());
             }
         }
     }
@@ -225,7 +231,7 @@ pub fn build_plan(cfg: &PrinterConfig) -> Vec<PrinterStep> {
                 if let Some(server) = extract_server_from_unc(&target) {
                     steps.push(PrinterStep {
                         id: "auth_share".into(),
-                        title: format!("Autenticar sesión con {server}"),
+                        title: format!("Guardar credenciales y autenticar sesión con {server}"),
                         kind: PrinterStepKind::AuthenticateShare {
                             server,
                             user: cfg.username.trim().to_string(),
@@ -271,11 +277,13 @@ pub fn build_plan(cfg: &PrinterConfig) -> Vec<PrinterStep> {
             }
         }
         PrinterMode::ConnectTcpIp => {
-            steps.push(PrinterStep {
-                id: "stage_inf".into(),
-                title: "Cargar driver (.inf) en esta PC".into(),
-                kind: PrinterStepKind::StageDriverInf { inf_path: inf.clone() },
-            });
+            if !inf.is_empty() {
+                steps.push(PrinterStep {
+                    id: "stage_inf".into(),
+                    title: "Cargar driver (.inf) en esta PC".into(),
+                    kind: PrinterStepKind::StageDriverInf { inf_path: inf.clone() },
+                });
+            }
             steps.push(PrinterStep {
                 id: "create_tcpip_port".into(),
                 title: format!("Crear puerto Standard TCP/IP (IP_{target})"),
@@ -503,14 +511,48 @@ fn authenticate_share(
     pass: &str,
     dry_run: bool,
 ) -> Result<Vec<String>, String> {
+    let host = server.trim_start_matches('\\');
     let ipc = format!(r"{server}\IPC$");
     if dry_run || !cfg!(target_os = "windows") {
-        return Ok(vec![format!(
-            "[SIMULADO] net use \"{ipc}\" /user:\"{user}\" *** /persistent:yes"
-        )]);
+        return Ok(vec![
+            format!("[SIMULADO] cmdkey /add:{host} /user:{user} /pass:***"),
+            format!("[SIMULADO] net use \"{ipc}\" /user:\"{user}\" *** /persistent:yes"),
+        ]);
     }
 
-    let _ = Command::new("net").args(["use", &ipc, "/delete", "/y"]).output();
+    let mut log = Vec::new();
+
+    // 1. Persist credentials permanently in Windows Credential Manager so they survive
+    //    reboots and are visible to non-elevated user apps + Print Spooler.
+    let _ = registry::hidden_command(registry::system_tool("cmdkey.exe"))
+        .arg(format!("/delete:{host}"))
+        .output();
+
+    let mut cmdkey = registry::hidden_command(registry::system_tool("cmdkey.exe"));
+    cmdkey.arg(format!("/add:{host}"));
+    cmdkey.arg(format!("/user:{user}"));
+    if !pass.is_empty() {
+        cmdkey.arg(format!("/pass:{pass}"));
+    } else {
+        cmdkey.arg("/pass:");
+    }
+    let ck_out = cmdkey
+        .output()
+        .map_err(|e| format!("No se pudo ejecutar cmdkey.exe: {e}"))?;
+    if ck_out.status.success() {
+        log.push(format!("Credenciales guardadas permanentemente en Windows para {host}"));
+    } else {
+        let stderr = String::from_utf8_lossy(&ck_out.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&ck_out.stdout).trim().to_string();
+        return Err(format!(
+            "No se pudieron guardar las credenciales para {host}: {stderr} {stdout}"
+        ));
+    }
+
+    // 2. Establish an active SMB IPC$ session immediately for the current installation.
+    let _ = registry::hidden_command(registry::system_tool("net.exe"))
+        .args(["use", &ipc, "/delete", "/y"])
+        .output();
     let mut args = vec!["use".to_string(), ipc.clone()];
     if !pass.is_empty() {
         args.push(pass.to_string());
@@ -518,13 +560,14 @@ fn authenticate_share(
     args.push(format!("/user:{user}"));
     args.push("/persistent:yes".to_string());
 
-    let output = Command::new("net")
+    let output = registry::hidden_command(registry::system_tool("net.exe"))
         .args(&args)
         .output()
         .map_err(|e| format!("No se pudo ejecutar net use: {e}"))?;
 
     if output.status.success() {
-        Ok(vec![format!("Sesión autenticada en {server}")])
+        log.push(format!("Sesión autenticada en {server}"));
+        Ok(log)
     } else {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         Err(format!("Falló la autenticación en {server}: {stderr}"))
@@ -605,28 +648,38 @@ fn connect_unc_local_port(
     // 2. Restart spooler so the new Local Port is visible.
     log.extend(restart_spooler(dry_run)?);
 
-    // 3. Install printer bound to the Local Port using the local .inf driver.
-    let install_preview = format!(
-        "rundll32 printui.dll,PrintUIEntry /if /b \"{printer_name}\" /f \"{inf_path}\" /r \"{unc}\" /m \"{model}\""
-    );
+    // 3. Install printer bound to the Local Port using either an external .inf or an already-installed driver.
+    let install_preview = if inf_path.is_empty() {
+        format!(
+            "rundll32 printui.dll,PrintUIEntry /if /b \"{printer_name}\" /r \"{unc}\" /m \"{model}\""
+        )
+    } else {
+        format!(
+            "rundll32 printui.dll,PrintUIEntry /if /b \"{printer_name}\" /f \"{inf_path}\" /r \"{unc}\" /m \"{model}\""
+        )
+    };
     if dry_run || !cfg!(target_os = "windows") {
         log.push(format!("[SIMULADO] {install_preview}"));
         return Ok(log);
     }
 
-    let output = Command::new(registry::system_tool("rundll32.exe"))
-        .args([
-            "printui.dll,PrintUIEntry",
-            "/if",
-            "/b",
-            printer_name,
-            "/f",
-            inf_path,
-            "/r",
-            unc,
-            "/m",
-            model,
-        ])
+    let mut args = vec![
+        "printui.dll,PrintUIEntry",
+        "/if",
+        "/b",
+        printer_name,
+        "/r",
+        unc,
+        "/m",
+        model,
+    ];
+    if !inf_path.is_empty() {
+        args.push("/f");
+        args.push(inf_path);
+    }
+
+    let output = registry::hidden_command(registry::system_tool("rundll32.exe"))
+        .args(&args)
         .output()
         .map_err(|e| format!("No se pudo instalar la impresora por Puerto Local: {e}"))?;
 
@@ -685,26 +738,36 @@ fn install_tcpip_printer(
     dry_run: bool,
 ) -> Result<Vec<String>, String> {
     let port = format!("IP_{ip}");
-    let preview = format!(
-        "rundll32 printui.dll,PrintUIEntry /if /b \"{printer_name}\" /f \"{inf_path}\" /r \"{port}\" /m \"{model}\""
-    );
+    let preview = if inf_path.is_empty() {
+        format!(
+            "rundll32 printui.dll,PrintUIEntry /if /b \"{printer_name}\" /r \"{port}\" /m \"{model}\""
+        )
+    } else {
+        format!(
+            "rundll32 printui.dll,PrintUIEntry /if /b \"{printer_name}\" /f \"{inf_path}\" /r \"{port}\" /m \"{model}\""
+        )
+    };
     if dry_run || !cfg!(target_os = "windows") {
         return Ok(vec![format!("[SIMULADO] {preview}")]);
     }
 
-    let output = Command::new(registry::system_tool("rundll32.exe"))
-        .args([
-            "printui.dll,PrintUIEntry",
-            "/if",
-            "/b",
-            printer_name,
-            "/f",
-            inf_path,
-            "/r",
-            &port,
-            "/m",
-            model,
-        ])
+    let mut args = vec![
+        "printui.dll,PrintUIEntry",
+        "/if",
+        "/b",
+        printer_name,
+        "/r",
+        &port,
+        "/m",
+        model,
+    ];
+    if !inf_path.is_empty() {
+        args.push("/f");
+        args.push(inf_path);
+    }
+
+    let output = registry::hidden_command(registry::system_tool("rundll32.exe"))
+        .args(&args)
         .output()
         .map_err(|e| format!("No se pudo instalar la impresora TCP/IP: {e}"))?;
 
@@ -714,6 +777,134 @@ fn install_tcpip_printer(
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         Err(format!("Error al instalar impresora '{printer_name}': {stderr}"))
     }
+}
+
+/// Built-in / widely available universal printer drivers prioritized for quick testing.
+const UNIVERSAL_PRESETS: [&str; 4] = [
+    "Microsoft PCL6 Class Driver",
+    "HP Universal Printing PCL 6",
+    "Microsoft PS Class Driver",
+    "Generic / Text Only",
+];
+
+/// Returns true when a driver name corresponds to a universal / generic class driver.
+pub fn is_universal_driver(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains("universal")
+        || lower.contains("pcl6")
+        || lower.contains("pcl 6")
+        || lower.contains("class driver")
+        || lower.contains("generic / text")
+        || lower.contains("point and print compatibility")
+}
+
+fn is_virtual_non_hardware_driver(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains("print to pdf")
+        || lower.contains("xps document")
+        || lower.contains("onenote")
+        || lower.contains("dopdf")
+        || lower == "microsoft shared fax driver"
+        || lower.contains("fax")
+}
+
+/// Extracts driver model names from `reg query <Drivers\Version-N>` subkey output.
+pub fn parse_installed_drivers_from_reg(stdout: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in stdout.lines() {
+        let line = raw.trim();
+        if !line.to_ascii_uppercase().starts_with("HKEY_") {
+            continue;
+        }
+        if let Some(name) = line.rsplit('\\').next() {
+            let trimmed = name.trim();
+            if !trimmed.is_empty()
+                && !trimmed.eq_ignore_ascii_case("Version-3")
+                && !trimmed.eq_ignore_ascii_case("Version-4")
+            {
+                out.push(trimmed.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// Deduplicates and sorts drivers so Universal/PCL6 drivers come first, hardware drivers
+/// second, and virtual PDF/XPS/Fax drivers last.
+pub fn prioritize_drivers(raw: Vec<String>) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut unique = Vec::new();
+    for d in raw {
+        let t = d.trim().to_string();
+        if !t.is_empty() && seen.insert(t.to_ascii_lowercase()) {
+            unique.push(t);
+        }
+    }
+
+    unique.sort_by(|a, b| {
+        let rank = |s: &str| -> (u8, usize, String) {
+            if let Some(pos) = UNIVERSAL_PRESETS
+                .iter()
+                .position(|p| p.eq_ignore_ascii_case(s))
+            {
+                (0, pos, s.to_ascii_lowercase())
+            } else if is_universal_driver(s) {
+                (1, 0, s.to_ascii_lowercase())
+            } else if is_virtual_non_hardware_driver(s) {
+                (3, 0, s.to_ascii_lowercase())
+            } else {
+                (2, 0, s.to_ascii_lowercase())
+            }
+        };
+        rank(a).cmp(&rank(b))
+    });
+    unique
+}
+
+/// Lists printer drivers currently installed in Windows, prioritized with Universal
+/// drivers at the top so the user can test immediately without hunting for `.inf` files.
+pub fn list_installed_drivers(dry_run: bool) -> Vec<String> {
+    if dry_run || !cfg!(target_os = "windows") {
+        return prioritize_drivers(vec![
+            "Microsoft PCL6 Class Driver".into(),
+            "HP Universal Printing PCL 6".into(),
+            "Microsoft PS Class Driver".into(),
+            "Generic / Text Only".into(),
+            "HP LaserJet P1102w".into(),
+            "EPSON L3110 Series".into(),
+            "Microsoft Print To PDF".into(),
+        ]);
+    }
+
+    let roots = [
+        r"HKLM\SYSTEM\CurrentControlSet\Control\Print\Environments\Windows x64\Drivers\Version-3",
+        r"HKLM\SYSTEM\CurrentControlSet\Control\Print\Environments\Windows x64\Drivers\Version-4",
+        r"HKLM\SYSTEM\CurrentControlSet\Control\Print\Environments\Windows NT x86\Drivers\Version-3",
+        r"HKLM\SYSTEM\CurrentControlSet\Control\Print\Environments\Windows NT x86\Drivers\Version-4",
+    ];
+
+    let mut found = Vec::new();
+    let wow64 = registry::is_wow64();
+    for root in roots {
+        let mut cmd = registry::hidden_command(registry::system_tool("reg.exe"));
+        cmd.args(["query", root]);
+        if registry::needs_reg64_flag(root, wow64) {
+            cmd.arg("/reg:64");
+        }
+        if let Ok(out) = cmd.output() {
+            if out.status.success() {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                found.extend(parse_installed_drivers_from_reg(&stdout));
+            }
+        }
+    }
+
+    // Always keep the standard universal presets available at the top/fallback.
+    for preset in UNIVERSAL_PRESETS {
+        found.push(preset.to_string());
+    }
+
+    prioritize_drivers(found)
 }
 
 #[cfg(test)]
@@ -729,6 +920,30 @@ mod tests {
             extract_server_from_unc(r"\\192.168.1.10\HP_Laser"),
             Some(r"\\192.168.1.10".to_string())
         );
+    }
+
+    #[test]
+    fn prioritizes_universal_drivers_and_allows_local_port_without_inf() {
+        let parsed = parse_installed_drivers_from_reg(
+            "HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\Print\\Environments\\Windows x64\\Drivers\\Version-3\\HP LaserJet P1102w\n\
+             HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\Print\\Environments\\Windows x64\\Drivers\\Version-3\\Microsoft Print To PDF\n\
+             HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\Print\\Environments\\Windows x64\\Drivers\\Version-3\\Microsoft PCL6 Class Driver\n",
+        );
+        let sorted = prioritize_drivers(parsed);
+        assert_eq!(sorted[0], "Microsoft PCL6 Class Driver");
+        assert_eq!(sorted[1], "HP LaserJet P1102w");
+        assert_eq!(sorted[2], "Microsoft Print To PDF");
+
+        let cfg = PrinterConfig {
+            mode: PrinterMode::ConnectShared,
+            target: r"\\192.168.1.10\HP_Oficina".into(),
+            printer_name: "HP Oficina".into(),
+            driver_inf: String::new(),
+            driver_model: "Microsoft PCL6 Class Driver".into(),
+            use_local_port_bypass: true,
+            ..Default::default()
+        };
+        assert!(validate_config(&cfg).is_ok());
     }
 
     #[test]

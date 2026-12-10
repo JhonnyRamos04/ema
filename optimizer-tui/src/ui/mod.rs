@@ -186,8 +186,8 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
         let scroll = "PgUp/Dn";
         let hints: Vec<(&str, &str)> = match app.screen {
             Screen::MainMenu => vec![(nav, "elegir"), ("Enter", "abrir"), ("Q", "salir")],
-            Screen::Home => vec![(nav, "elegir"), ("Enter", "seguir"), (scroll, "leer"), ("Esc", "menú")],
-            Screen::Custom => vec![(nav, "mover"), (space, "marcar"), ("Enter", "seguir"), ("Esc", "volver")],
+            Screen::Home => vec![(nav, "elegir"), ("Enter", "seguir"), ("R", "verificar"), (scroll, "leer"), ("Esc", "menú")],
+            Screen::Custom => vec![(nav, "mover"), (space, "marcar"), ("R", "verificar"), ("Enter", "seguir"), ("Esc", "volver")],
             Screen::Confirm => vec![("Enter", "EMPEZAR"), (nav, "scroll"), ("Esc", "volver")],
             Screen::Running | Screen::PrinterRunning => vec![("", "Trabajando... no apagues la PC")],
             Screen::Done | Screen::PrinterDone => vec![(nav, "scroll"), ("Enter", "menú"), ("Q", "salir")],
@@ -224,10 +224,17 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
                 }
             }
             Screen::PrinterMode => vec![(nav, "elegir"), ("Enter", "seguir"), (scroll, "guía"), ("Esc", "menú")],
-            Screen::PrinterForm => vec![("Tab", "campo"), (space, "modo"), ("Enter", "revisar"), ("Esc", "volver")],
+            Screen::PrinterForm => {
+                if app.driver_picker_open {
+                    vec![(nav, "elegir"), ("Enter", "usar driver"), ("Esc", "volver")]
+                } else {
+                    vec![("Tab", "campo"), ("F2", "drivers"), (space, "modo"), ("Enter", "revisar"), ("Esc", "volver")]
+                }
+            }
             Screen::PrinterConfirm => vec![("Enter", "APLICAR"), (nav, "scroll"), ("Esc", "editar")],
             Screen::Corposalud => vec![
                 (nav, "ítem"),
+                ("D", "desplegar"),
                 ("A", "auto-fix"),
                 ("G", "IA"),
                 ("R", "scan"),
@@ -351,5 +358,24 @@ mod tests {
         app.proc_vt_editing_key = true;
         let key_frame = render_to_string(&app, 80, 24);
         assert!(key_frame.contains("Configurar VT_API_KEY"));
+    }
+
+    #[test]
+    fn optimizer_home_and_custom_render_live_tweak_states() {
+        let os = os_detect::detect_os(WindowsVersion::from_cli_arg("win11"));
+        let mut app = App::new(os, true, true);
+        let states = crate::modules::tweaks::inspect_all_tweaks(&app.tweaks, true);
+        app.tweak_states = states.into_iter().map(Some).collect();
+
+        app.screen = Screen::Home;
+        let home_frame = render_to_string(&app, 110, 30);
+        assert!(home_frame.contains("Estado actual en Windows:"));
+        assert!(home_frame.contains("[OK]"));
+
+        app.screen = Screen::Custom;
+        let custom_frame = render_to_string(&app, 110, 30);
+        assert!(custom_frame.contains("Estado en Windows:"));
+        assert!(custom_frame.contains("[OK]"));
+        assert!(custom_frame.contains("Widgets y clima"));
     }
 }

@@ -1,8 +1,23 @@
 use super::{render_scrollable_paragraph, split_responsive, ACCENT, BAD, MUTED, OK, WARN};
 use crate::app::{App, StepStatus};
-use crate::modules::tweaks::Risk;
+use crate::modules::tweaks::{Risk, TweakLiveState};
 use ratatui::prelude::*;
 use ratatui::widgets::{Block, Borders, Gauge, List, ListItem, ListState, Paragraph, Wrap};
+
+pub fn live_state_badge(state: Option<&TweakLiveState>, scanning: bool) -> Span<'static> {
+    if scanning && state.is_none() {
+        return Span::styled("[..] ", Style::default().fg(MUTED));
+    }
+    match state {
+        Some(TweakLiveState::Applied) => Span::styled("[OK] ", Style::default().fg(OK).bold()),
+        Some(TweakLiveState::Partial { applied, total }) => {
+            Span::styled(format!("[{applied}/{total}] "), Style::default().fg(WARN).bold())
+        }
+        Some(TweakLiveState::NotApplied) => Span::styled("[PEND] ", Style::default().fg(MUTED)),
+        Some(TweakLiveState::NotVerifiable) => Span::styled("[ACC] ", Style::default().fg(ACCENT)),
+        None => Span::styled("[--] ", Style::default().fg(MUTED)),
+    }
+}
 
 fn titled(title: &str) -> Block<'static> {
     Block::default()
@@ -18,14 +33,19 @@ pub fn draw_custom(f: &mut Frame, area: Rect, app: &App) {
     let items: Vec<ListItem> = app
         .tweaks
         .iter()
-        .zip(&app.selected)
-        .map(|(t, on)| {
-            let mark = if *on {
+        .enumerate()
+        .map(|(i, t)| {
+            let on = app.selected.get(i).copied().unwrap_or(false);
+            let mark = if on {
                 Span::styled("[x] ", Style::default().fg(OK).bold())
             } else {
                 Span::styled("[ ] ", Style::default().fg(MUTED))
             };
-            let mut spans = vec![mark, Span::raw(t.title)];
+            let live_badge = live_state_badge(
+                app.tweak_states.get(i).and_then(|s| s.as_ref()),
+                app.tweak_scan_loading,
+            );
+            let mut spans = vec![mark, live_badge, Span::raw(t.title)];
             if t.risk == Risk::Moderate {
                 spans.push(Span::styled("  (cuidado)", Style::default().fg(WARN)));
             }
@@ -34,8 +54,14 @@ pub fn draw_custom(f: &mut Frame, area: Rect, app: &App) {
         .collect();
 
     let count = app.selected.iter().filter(|s| **s).count();
+    let (applied, partial, pending) = app.tweak_summary_counts();
+    let list_title = if app.tweak_scan_loading {
+        format!("Elige los cambios ({count} marcados | verificando...)")
+    } else {
+        format!("Cambios ({count} marcados | {applied} OK, {partial} parc, {pending} pend)")
+    };
     let list = List::new(items)
-        .block(titled(&format!("Elige los cambios ({count} marcados)")))
+        .block(titled(&list_title))
         .highlight_style(Style::default().add_modifier(Modifier::REVERSED))
         .highlight_symbol("> ");
     let mut state = ListState::default().with_selected(Some(app.cursor));
@@ -44,8 +70,21 @@ pub fn draw_custom(f: &mut Frame, area: Rect, app: &App) {
     let t = &app.tweaks[app.cursor];
     let yes_no = |b: bool| if b { "Sí" } else { "No" };
     let risk_color = if t.risk == Risk::Safe { OK } else { WARN };
+    let (live_text, live_color) = match app.tweak_states.get(app.cursor).and_then(|s| s.as_ref()) {
+        Some(st @ TweakLiveState::Applied) => (st.detail_label(), OK),
+        Some(st @ TweakLiveState::Partial { .. }) => (st.detail_label(), WARN),
+        Some(st @ TweakLiveState::NotApplied) => (st.detail_label(), MUTED),
+        Some(st @ TweakLiveState::NotVerifiable) => (st.detail_label(), ACCENT),
+        None if app.tweak_scan_loading => ("Verificando estado actual en Windows...".into(), WARN),
+        None => ("Sin verificar (presiona R para comprobar)".into(), MUTED),
+    };
     let lines = vec![
         Line::from(Span::styled(t.title, Style::default().bold())),
+        Line::raw(""),
+        Line::from(vec![
+            Span::raw("Estado en Windows:   "),
+            Span::styled(live_text, Style::default().fg(live_color).bold()),
+        ]),
         Line::raw(""),
         Line::raw(t.description),
         Line::raw(""),

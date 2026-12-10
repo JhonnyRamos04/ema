@@ -23,12 +23,12 @@ pub fn draw_corposalud(f: &mut Frame, area: Rect, app: &App) {
     if app.corpo_loading {
         let lines = vec![
             Line::from(Span::styled(
-                "Ejecutando auditoría / acciones de CORPOSALUD...",
+                "Ejecutando auditoría / despliegue Zero-Touch de CORPOSALUD...",
                 Style::default().fg(WARN).bold(),
             )),
             Line::raw(""),
             Line::from(Span::styled(
-                "Revisando .NET 3.5, Oracle 10g, NLS_LANG (WOW6432Node), Centura 1.5/2.1, OCI32, SMB 1.0 y red...",
+                "Procesando .NET 3.5, Oracle 10g, Centura 1.5/2.1, SQL.INI, tnsnames.ora, fuentes, OCI32 y SMB 1.0 (puede tardar unos minutos)...",
                 Style::default().fg(MUTED),
             )),
         ];
@@ -103,14 +103,37 @@ pub fn draw_corposalud(f: &mut Frame, area: Rect, app: &App) {
             Span::styled("Automatizable: ", Style::default().fg(MUTED)),
             Span::styled(
                 if current.auto_fixable {
-                    "Sí (tecla A: Auto-configurar Windows)"
+                    "Sí (tecla A: Auto-configurar | tecla D: Desplegar paquete)"
+                } else if rep.package.is_some() {
+                    "Sí con paquete (tecla D: Desplegar Zero-Touch)"
                 } else {
-                    "Solo verificación (instalación/copia manual)"
+                    "Requiere carpeta 'corposalud_pkg' al lado de EMA (tecla D)"
                 },
-                Style::default().fg(if current.auto_fixable { OK } else { WARN }),
+                Style::default().fg(if current.auto_fixable || rep.package.is_some() {
+                    OK
+                } else {
+                    WARN
+                }),
             ),
         ]),
     ];
+
+    lines.push(Line::raw(""));
+    if let Some(pkg) = &rep.package {
+        lines.push(Line::from(vec![
+            Span::styled("Paquete Zero-Touch: ", Style::default().fg(OK).bold()),
+            Span::styled(pkg.summary_line(), Style::default().fg(OK)),
+        ]));
+        lines.push(Line::from(Span::styled(
+            format!("  Ruta: {} (presiona D para instalar todo)", pkg.root.display()),
+            Style::default().fg(MUTED),
+        )));
+    } else {
+        lines.push(Line::from(vec![
+            Span::styled("Paquete Zero-Touch: ", Style::default().fg(WARN).bold()),
+            Span::raw("No detectado (coloca 'corposalud_pkg' junto a EMA)"),
+        ]));
+    }
 
     if !app.corpo_last_actions.is_empty() {
         lines.push(Line::raw(""));

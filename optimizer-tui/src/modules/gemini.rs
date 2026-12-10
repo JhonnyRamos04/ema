@@ -229,8 +229,8 @@ pub fn ask_assistant(
     };
 
     match call_gemini_api(&api_key, turns, &context) {
-        Ok(text) => AiAnswer {
-            source: "Gemini".into(),
+        Ok((text, route)) => AiAnswer {
+            source: format!("Gemini ({})", route.short_label()),
             body: text,
         },
         Err(err) => AiAnswer {
@@ -240,7 +240,11 @@ pub fn ask_assistant(
     }
 }
 
-fn call_gemini_api(api_key: &str, turns: &[AiTurn], context: &str) -> Result<String, String> {
+fn call_gemini_api(
+    api_key: &str,
+    turns: &[AiTurn],
+    context: &str,
+) -> Result<(String, http::NetworkRoute), String> {
     let url = format!(
         "https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent?key={api_key}"
     );
@@ -268,7 +272,7 @@ fn call_gemini_api(api_key: &str, turns: &[AiTurn], context: &str) -> Result<Str
         }
     });
 
-    let resp = http::call_with_proxy_fallback(8, 20, |agent| {
+    let (resp, route) = http::call_with_route_info(8, 20, |agent| {
         agent
             .post(&url)
             .set("Content-Type", "application/json")
@@ -286,7 +290,7 @@ fn call_gemini_api(api_key: &str, turns: &[AiTurn], context: &str) -> Result<Str
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "Gemini no devolvió texto.".to_string())?;
 
-    Ok(text)
+    Ok((text, route))
 }
 
 /// Built-in offline 4+1 troubleshooting matrix (4 practical solutions + 1 creative 5th).

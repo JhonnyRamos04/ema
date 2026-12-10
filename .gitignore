@@ -1,6 +1,8 @@
 # Build artifacts & compiled executables
 optimizer-tui/target/
 dist/
+iso/
+corposalud_pkg/
 
 # Secrets & local runtime state (NEVER commit API keys or institutional credentials)
 .env

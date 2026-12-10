@@ -49,6 +49,27 @@ impl Profile {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TweakLiveState {
+    Applied,
+    Partial { applied: usize, total: usize },
+    NotApplied,
+    NotVerifiable,
+}
+
+impl TweakLiveState {
+    pub fn detail_label(&self) -> String {
+        match self {
+            TweakLiveState::Applied => "Aplicado y activo en el sistema".to_string(),
+            TweakLiveState::Partial { applied, total } => {
+                format!("Parcial ({applied} de {total} ajustes activos — Windows pudo revertir parte)")
+            }
+            TweakLiveState::NotApplied => "Pendiente (no aplicado en el sistema)".to_string(),
+            TweakLiveState::NotVerifiable => "Acción puntual (sin estado persistente)".to_string(),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Tweak {
     pub id: &'static str,
@@ -80,6 +101,66 @@ pub fn default_selection(tweaks: &[Tweak], profile: Profile) -> Vec<bool> {
             Profile::Recommended | Profile::Custom => t.in_recommended,
         })
         .collect()
+}
+
+/// Inspects the live Windows state of a single tweak to verify whether its
+/// registry keys, services, and scheduled tasks are currently applied.
+pub fn inspect_tweak(tweak: &Tweak, dry_run: bool) -> TweakLiveState {
+    let mut verifiable = 0usize;
+    let mut applied = 0usize;
+
+    for action in &tweak.actions {
+        match action {
+            TweakAction::Registry(_) | TweakAction::Service(_) | TweakAction::ScheduledTaskDisable(_) => {
+                verifiable += 1;
+            }
+            TweakAction::Command(_) | TweakAction::CleanTempFiles => {}
+        }
+    }
+
+    if verifiable == 0 {
+        return TweakLiveState::NotVerifiable;
+    }
+
+    if dry_run || !cfg!(target_os = "windows") {
+        // Deterministic preview for simulation mode / non-Windows development.
+        return match tweak.id {
+            "telemetry" | "consumer_features" | "delivery_optimization" => TweakLiveState::Applied,
+            "telemetry_tasks" => TweakLiveState::Partial {
+                applied: verifiable.saturating_sub(1).max(1),
+                total: verifiable,
+            },
+            _ => TweakLiveState::NotApplied,
+        };
+    }
+
+    for action in &tweak.actions {
+        let ok = match action {
+            TweakAction::Registry(entry) => registry::check_registry(entry),
+            TweakAction::Service(svc) => registry::check_service(svc),
+            TweakAction::ScheduledTaskDisable(task) => registry::check_scheduled_task_disabled(task),
+            TweakAction::Command(_) | TweakAction::CleanTempFiles => continue,
+        };
+        if ok {
+            applied += 1;
+        }
+    }
+
+    if applied == verifiable {
+        TweakLiveState::Applied
+    } else if applied == 0 {
+        TweakLiveState::NotApplied
+    } else {
+        TweakLiveState::Partial {
+            applied,
+            total: verifiable,
+        }
+    }
+}
+
+/// Inspects all tweaks in the catalog and returns their current live system states.
+pub fn inspect_all_tweaks(tweaks: &[Tweak], dry_run: bool) -> Vec<TweakLiveState> {
+    tweaks.iter().map(|t| inspect_tweak(t, dry_run)).collect()
 }
 
 /// Runs every action of a tweak. Continues on individual failures and
@@ -204,5 +285,23 @@ mod tests {
         assert!(ids.contains(&"tls12"));
         assert!(!ids.contains(&"edge_background"));
         assert!(!ids.contains(&"windows_ai"));
+        assert!(!ids.contains(&"widgets_weather"));
+    }
+
+    #[test]
+    fn win10_and_win11_include_widgets_weather_tweak() {
+        let win10 = catalog_for(WindowsVersion::Windows10);
+        let win11 = catalog_for(WindowsVersion::Windows11);
+        assert!(win10.iter().any(|t| t.id == "widgets_weather" && t.in_safe && t.in_recommended));
+        assert!(win11.iter().any(|t| t.id == "widgets_weather" && t.in_safe && t.in_recommended));
+    }
+
+    #[test]
+    fn inspect_all_tweaks_marks_temp_files_non_verifiable() {
+        let tweaks = catalog_for(WindowsVersion::Windows11);
+        let states = inspect_all_tweaks(&tweaks, true);
+        assert_eq!(states.len(), tweaks.len());
+        let temp_idx = tweaks.iter().position(|t| t.id == "temp_files").unwrap();
+        assert_eq!(states[temp_idx], TweakLiveState::NotVerifiable);
     }
 }

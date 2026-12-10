@@ -8,7 +8,7 @@ use crate::modules::network_printers::{self, PrinterConfig, PrinterMode, Printer
 use crate::modules::os_detect::OsInfo;
 use crate::modules::processes::{self, ProcessEntry, RiskLevel};
 use crate::modules::startup::{self, StartupApp};
-use crate::modules::tweaks::{self, Profile, Tweak};
+use crate::modules::tweaks::{self, Profile, Tweak, TweakLiveState};
 use crate::modules::virustotal::{
     self, VtQueryError, VtReport, VtStatus, VT_RATE_LIMIT_COOLDOWN_SECS,
 };
@@ -133,11 +133,11 @@ impl PrinterField {
             (PrinterField::DriverInf, PrinterMode::PrepareServer) => {
                 "Archivo .inf del driver (opcional)"
             }
-            (PrinterField::DriverInf, _) => "Archivo .inf del driver",
+            (PrinterField::DriverInf, _) => "Archivo .inf del driver (opcional)",
             (PrinterField::DriverModel, PrinterMode::PrepareServer) => {
-                "Nombre del modelo en el .inf (opcional)"
+                "Modelo / Driver (opcional, F2 para elegir)"
             }
-            (PrinterField::DriverModel, _) => "Nombre del modelo en el .inf",
+            (PrinterField::DriverModel, _) => "Driver / Modelo (F2 o ←/→ para elegir)",
             (PrinterField::Username, _) => "Usuario del servidor (opcional)",
             (PrinterField::Password, _) => "Contraseña del servidor (opcional)",
         }
@@ -174,10 +174,10 @@ impl PrinterField {
                 "Si quieres precargar un driver (32 o 64 bits) desde una carpeta o USB, pega aquí la ruta al archivo .inf. Si solo quieres arreglar 0x0000011b, déjalo vacío."
             }
             (PrinterField::DriverInf, _) => {
-                "Ruta completa al archivo .inf del driver compatible con ESTA PC (32 o 64 bits). En modo normal es opcional; en modo compatible o TCP/IP es obligatorio."
+                "Opcional: solo si necesitas cargar un .inf externo desde carpeta o USB. Déjalo vacío para usar un driver ya instalado o universal."
             }
             (PrinterField::DriverModel, _) => {
-                "Nombre exacto del modelo tal como figura dentro del archivo .inf (por ejemplo 'HP Universal Printing PCL 6')."
+                "Presiona F2 (o ←/→) para elegir un driver ya instalado en Windows. Por defecto se selecciona un Driver Universal (PCL6) listo para probar."
             }
             (PrinterField::Username, _) => {
                 "Solo si la PC que comparte la impresora pide usuario y contraseña al entrar por red."
@@ -289,6 +289,8 @@ pub struct App {
     pub menu_index: usize,
     pub profile_index: usize,
     pub tweaks: Vec<Tweak>,
+    pub tweak_states: Vec<Option<TweakLiveState>>,
+    pub tweak_scan_loading: bool,
     pub selected: Vec<bool>,
     pub cursor: usize,
     pub notice: Option<String>,
@@ -321,10 +323,14 @@ pub struct App {
     pub ai_editing_key: bool,
     pub ai_loading: bool,
     pub ai_answer: Option<AiAnswer>,
+    pub ai_detected_proxy: Option<String>,
     pub printer_mode_index: usize,
     pub printer_cfg: PrinterConfig,
     pub printer_field_index: usize,
     pub printer_run: PrinterRunState,
+    pub installed_drivers: Vec<String>,
+    pub driver_picker_open: bool,
+    pub driver_picker_cursor: usize,
     pub corpo_loading: bool,
     pub corpo_report: Option<CorpoReport>,
     pub corpo_cursor: usize,
@@ -332,6 +338,7 @@ pub struct App {
     pub detail_scroll: u16,
     pub should_quit: bool,
     rx: Option<Receiver<ProgressMsg>>,
+    tweak_scan_rx: Option<Receiver<Vec<TweakLiveState>>>,
     printer_rx: Option<Receiver<PrinterProgressMsg>>,
     ai_rx: Option<Receiver<AiAnswer>>,
     diag_rx: Option<Receiver<DiagnosticReport>>,
@@ -345,6 +352,7 @@ pub struct App {
 impl App {
     pub fn new(os: OsInfo, is_admin: bool, dry_run: bool) -> Self {
         let tweaks = tweaks::catalog_for(os.version);
+        let tweak_states = vec![None; tweaks.len()];
         let selected = tweaks::default_selection(&tweaks, Profile::Recommended);
         Self {
             os,
@@ -354,6 +362,8 @@ impl App {
             menu_index: 0,
             profile_index: 0,
             tweaks,
+            tweak_states,
+            tweak_scan_loading: false,
             selected,
             cursor: 0,
             notice: None,
@@ -386,10 +396,14 @@ impl App {
             ai_editing_key: false,
             ai_loading: false,
             ai_answer: None,
+            ai_detected_proxy: None,
             printer_mode_index: 0,
             printer_cfg: PrinterConfig::default(),
             printer_field_index: 0,
             printer_run: PrinterRunState::default(),
+            installed_drivers: Vec::new(),
+            driver_picker_open: false,
+            driver_picker_cursor: 0,
             corpo_loading: false,
             corpo_report: None,
             corpo_cursor: 0,
@@ -397,6 +411,7 @@ impl App {
             detail_scroll: 0,
             should_quit: false,
             rx: None,
+            tweak_scan_rx: None,
             printer_rx: None,
             ai_rx: None,
             diag_rx: None,
@@ -562,7 +577,10 @@ impl App {
             KeyCode::Char('8') => self.menu_index = 7,
             KeyCode::Char('9') => self.menu_index = 8,
             KeyCode::Enter => match self.menu_index {
-                0 => self.screen = Screen::Home,
+                0 => {
+                    self.screen = Screen::Home;
+                    self.start_tweak_scan();
+                }
                 1 => {
                     self.startup_apps = startup::list_startup_apps(self.dry_run);
                     self.startup_cursor = 0;
@@ -584,6 +602,7 @@ impl App {
                 6 => {
                     self.history = load_history();
                     self.ai_editing_key = false;
+                    self.ai_detected_proxy = crate::utils::http::detect_system_proxy();
                     self.screen = Screen::AiAssistant;
                 }
                 7 => {
@@ -619,6 +638,9 @@ impl App {
                     Screen::Confirm
                 };
             }
+            KeyCode::Char('r') | KeyCode::Char('R') => {
+                self.start_tweak_scan();
+            }
             KeyCode::Esc => self.screen = Screen::MainMenu,
             KeyCode::Char('q') => self.should_quit = true,
             _ => {}
@@ -637,6 +659,9 @@ impl App {
                 } else {
                     self.notice = Some("Marca al menos un cambio con la barra espaciadora.".into());
                 }
+            }
+            KeyCode::Char('r') | KeyCode::Char('R') => {
+                self.start_tweak_scan();
             }
             KeyCode::Esc => self.screen = Screen::Home,
             _ => {}
@@ -758,6 +783,9 @@ impl App {
                 } else {
                     format!("Aplicados: {ok_count}, con error: {err_count}. Revisa el historial.")
                 });
+            }
+            KeyCode::Char('r') | KeyCode::Char('R') => {
+                self.start_tweak_scan();
             }
             KeyCode::Esc => self.screen = Screen::MainMenu,
             _ => {}
@@ -1552,6 +1580,7 @@ impl App {
         self.ai_turns.clear();
         self.ai_input.clear();
         self.ai_answer = None;
+        self.ai_detected_proxy = crate::utils::http::detect_system_proxy();
         self.detail_scroll = 0;
     }
 
@@ -1726,6 +1755,16 @@ impl App {
                         ..Default::default()
                     };
                 }
+                self.installed_drivers = network_printers::list_installed_drivers(self.dry_run);
+                self.driver_picker_open = false;
+                self.driver_picker_cursor = 0;
+                if self.printer_cfg.driver_model.is_empty()
+                    && (mode == PrinterMode::ConnectTcpIp || self.printer_cfg.use_local_port_bypass)
+                {
+                    if let Some(first) = self.installed_drivers.first() {
+                        self.printer_cfg.driver_model = first.clone();
+                    }
+                }
                 self.printer_field_index = 0;
                 self.screen = Screen::PrinterForm;
             }
@@ -1736,11 +1775,73 @@ impl App {
     }
 
     fn on_key_printer_form(&mut self, code: KeyCode) {
+        if self.driver_picker_open {
+            let len = self.installed_drivers.len();
+            match code {
+                KeyCode::Up | KeyCode::Char('k') if len > 0 => {
+                    self.driver_picker_cursor = (self.driver_picker_cursor + len - 1) % len;
+                }
+                KeyCode::Down | KeyCode::Char('j') if len > 0 => {
+                    self.driver_picker_cursor = (self.driver_picker_cursor + 1) % len;
+                }
+                KeyCode::Enter if len > 0 => {
+                    if let Some(chosen) = self.installed_drivers.get(self.driver_picker_cursor) {
+                        self.printer_cfg.driver_model = chosen.clone();
+                        self.printer_cfg.driver_inf.clear();
+                        self.notice = Some(format!("Driver seleccionado: {chosen}"));
+                    }
+                    self.driver_picker_open = false;
+                }
+                KeyCode::Esc | KeyCode::F(2) => {
+                    self.driver_picker_open = false;
+                }
+                _ => {}
+            }
+            return;
+        }
+
         let fields = self.printer_fields();
         let len = fields.len();
         let current = fields[self.printer_field_index];
 
         match code {
+            KeyCode::F(2) => {
+                if self.installed_drivers.is_empty() {
+                    self.installed_drivers = network_printers::list_installed_drivers(self.dry_run);
+                }
+                if let Some(pos) = self
+                    .installed_drivers
+                    .iter()
+                    .position(|d| d.eq_ignore_ascii_case(&self.printer_cfg.driver_model))
+                {
+                    self.driver_picker_cursor = pos;
+                } else {
+                    self.driver_picker_cursor = 0;
+                }
+                self.driver_picker_open = true;
+            }
+            KeyCode::Left if current == PrinterField::DriverModel && !self.installed_drivers.is_empty() => {
+                let dlen = self.installed_drivers.len();
+                let cur = self
+                    .installed_drivers
+                    .iter()
+                    .position(|d| d.eq_ignore_ascii_case(&self.printer_cfg.driver_model))
+                    .unwrap_or(0);
+                let next = (cur + dlen - 1) % dlen;
+                self.printer_cfg.driver_model = self.installed_drivers[next].clone();
+                self.printer_cfg.driver_inf.clear();
+            }
+            KeyCode::Right if current == PrinterField::DriverModel && !self.installed_drivers.is_empty() => {
+                let dlen = self.installed_drivers.len();
+                let cur = self
+                    .installed_drivers
+                    .iter()
+                    .position(|d| d.eq_ignore_ascii_case(&self.printer_cfg.driver_model))
+                    .unwrap_or(dlen - 1);
+                let next = (cur + 1) % dlen;
+                self.printer_cfg.driver_model = self.installed_drivers[next].clone();
+                self.printer_cfg.driver_inf.clear();
+            }
             KeyCode::Up | KeyCode::BackTab => {
                 self.printer_field_index = (self.printer_field_index + len - 1) % len;
             }
@@ -1759,12 +1860,24 @@ impl App {
             }
             KeyCode::Char(' ') if current == PrinterField::LocalPortBypass => {
                 self.printer_cfg.use_local_port_bypass = !self.printer_cfg.use_local_port_bypass;
+                if self.printer_cfg.use_local_port_bypass && self.printer_cfg.driver_model.is_empty() {
+                    if let Some(first) = self.installed_drivers.first() {
+                        self.printer_cfg.driver_model = first.clone();
+                    }
+                }
             }
             KeyCode::Char(c) => {
                 if current == PrinterField::LocalPortBypass {
                     if c == 'x' || c == 'X' {
                         self.printer_cfg.use_local_port_bypass =
                             !self.printer_cfg.use_local_port_bypass;
+                        if self.printer_cfg.use_local_port_bypass
+                            && self.printer_cfg.driver_model.is_empty()
+                        {
+                            if let Some(first) = self.installed_drivers.first() {
+                                self.printer_cfg.driver_model = first.clone();
+                            }
+                        }
                     }
                 } else if let Some(buf) = self.field_buf_mut(current) {
                     buf.push(c);
@@ -1841,6 +1954,41 @@ impl App {
         self.corpo_rx = Some(rx);
     }
 
+    fn start_corposalud_deploy(&mut self) {
+        if !self.can_apply() {
+            self.notice = Some(
+                "Se necesitan permisos de administrador para desplegar el paquete CORPOSALUD."
+                    .into(),
+            );
+            return;
+        }
+        let Some(pkg) = self
+            .corpo_report
+            .as_ref()
+            .and_then(|r| r.package.clone())
+            .or_else(corposalud::detect_package)
+        else {
+            self.notice = Some(
+                "No se detectó la carpeta 'corposalud_pkg' junto a EMA. Cópiala al lado del .exe."
+                    .into(),
+            );
+            return;
+        };
+        self.corpo_loading = true;
+        let dry_run = self.dry_run;
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let results = corposalud::deploy_zero_touch_package(&pkg, dry_run);
+            let refreshed = corposalud::inspect_corposalud(dry_run);
+            let _ = tx.send(CorpoWorkerMsg::ActionDone {
+                label: "CORPOSALUD: Despliegue Zero-Touch".into(),
+                results,
+                refreshed,
+            });
+        });
+        self.corpo_rx = Some(rx);
+    }
+
     fn on_key_corposalud(&mut self, code: KeyCode) {
         if self.corpo_loading {
             return;
@@ -1856,6 +2004,7 @@ impl App {
                 self.detail_scroll = 0;
             }
             KeyCode::Char('a') | KeyCode::Char('A') => self.start_corposalud_autofix(),
+            KeyCode::Char('d') | KeyCode::Char('D') => self.start_corposalud_deploy(),
             KeyCode::Char('r') | KeyCode::Char('R') => self.start_corposalud_scan(),
             KeyCode::Char('g') | KeyCode::Char('G') => {
                 if let Some(rep) = self.corpo_report.clone() {
@@ -1868,6 +2017,36 @@ impl App {
             KeyCode::Esc | KeyCode::Char('q') => self.screen = Screen::MainMenu,
             _ => {}
         }
+    }
+
+    pub fn start_tweak_scan(&mut self) {
+        if self.tweak_scan_loading {
+            return;
+        }
+        self.tweak_scan_loading = true;
+        let tweaks = self.tweaks.clone();
+        let dry_run = self.dry_run;
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let states = tweaks::inspect_all_tweaks(&tweaks, dry_run);
+            let _ = tx.send(states);
+        });
+        self.tweak_scan_rx = Some(rx);
+    }
+
+    pub fn tweak_summary_counts(&self) -> (usize, usize, usize) {
+        let mut applied = 0usize;
+        let mut partial = 0usize;
+        let mut pending = 0usize;
+        for st in self.tweak_states.iter().flatten() {
+            match st {
+                TweakLiveState::Applied => applied += 1,
+                TweakLiveState::Partial { .. } => partial += 1,
+                TweakLiveState::NotApplied => pending += 1,
+                TweakLiveState::NotVerifiable => {}
+            }
+        }
+        (applied, partial, pending)
     }
 
     fn start_run(&mut self) {
@@ -1913,6 +2092,22 @@ impl App {
     }
 
     pub fn poll_worker(&mut self) {
+        if let Some(rx) = &self.tweak_scan_rx {
+            match rx.try_recv() {
+                Ok(states) => {
+                    self.tweak_states = states.into_iter().map(Some).collect();
+                    self.tweak_scan_loading = false;
+                    self.tweak_scan_rx = None;
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => {
+                    self.tweak_scan_loading = false;
+                    self.tweak_scan_rx = None;
+                }
+            }
+        }
+
+        let mut refresh_tweaks = false;
         if let Some(rx) = &self.rx {
             loop {
                 match rx.try_recv() {
@@ -1937,6 +2132,7 @@ impl App {
                             self.run.audit_path = path;
                             self.run.finished = true;
                             self.screen = Screen::Done;
+                            refresh_tweaks = true;
                         }
                     },
                     Err(TryRecvError::Empty) => break,
@@ -1953,6 +2149,9 @@ impl App {
                     }
                 }
             }
+        }
+        if refresh_tweaks {
+            self.start_tweak_scan();
         }
 
         if let Some(rx) = &self.printer_rx {

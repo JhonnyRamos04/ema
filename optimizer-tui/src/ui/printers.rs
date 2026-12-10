@@ -1,6 +1,6 @@
 use super::{render_scrollable_paragraph, split_responsive, ACCENT, BAD, MUTED, OK, WARN};
 use crate::app::{App, PrinterField, StepStatus};
-use crate::modules::network_printers::{detected_arch, PrinterMode};
+use crate::modules::network_printers::{detected_arch, is_universal_driver, PrinterMode};
 use ratatui::prelude::*;
 use ratatui::widgets::{Block, Borders, Gauge, List, ListItem, ListState, Paragraph, Wrap};
 
@@ -109,6 +109,11 @@ pub fn draw_mode_select(f: &mut Frame, area: Rect, app: &App) {
 }
 
 pub fn draw_form(f: &mut Frame, area: Rect, app: &App) {
+    if app.driver_picker_open {
+        draw_driver_picker(f, area, app);
+        return;
+    }
+
     let [left, right] = split_responsive(area, 60, 62);
 
     let fields = app.printer_fields();
@@ -194,6 +199,52 @@ pub fn draw_form(f: &mut Frame, area: Rect, app: &App) {
     ];
 
     render_scrollable_paragraph(f, right, "Ayuda del campo", help_lines, app.detail_scroll);
+}
+
+fn draw_driver_picker(f: &mut Frame, area: Rect, app: &App) {
+    let [left, right] = split_responsive(area, 62, 60);
+
+    let items: Vec<ListItem> = app
+        .installed_drivers
+        .iter()
+        .map(|name| {
+            let mut spans = Vec::new();
+            if is_universal_driver(name) {
+                spans.push(Span::styled("[UNIVERSAL] ", Style::default().fg(OK).bold()));
+            } else {
+                spans.push(Span::styled("[LOCAL]     ", Style::default().fg(MUTED)));
+            }
+            spans.push(Span::raw(name.clone()));
+            ListItem::new(Line::from(spans))
+        })
+        .collect();
+
+    let list = List::new(items)
+        .block(titled(&format!(
+            "Selector de Drivers ({} disponibles)",
+            app.installed_drivers.len()
+        )))
+        .highlight_style(Style::default().fg(ACCENT).add_modifier(Modifier::REVERSED))
+        .highlight_symbol("> ");
+    let mut state = ListState::default().with_selected(Some(app.driver_picker_cursor));
+    f.render_stateful_widget(list, left, &mut state);
+
+    let info = vec![
+        Line::from(Span::styled(
+            "Drivers universales recomendados primero",
+            Style::default().fg(OK).bold(),
+        )),
+        Line::raw(""),
+        Line::raw("• Microsoft PCL6 Class Driver / HP Universal PCL 6: funcionan en la mayoría de impresoras láser de oficina sin buscar .inf."),
+        Line::raw("• Generic / Text Only: útil para impresoras matriciales o de tickets."),
+        Line::raw("• [LOCAL]: drivers específicos ya instalados en esta PC."),
+        Line::raw(""),
+        Line::from(Span::styled(
+            "Enter: usar este driver (sin .inf) | Esc: volver",
+            Style::default().fg(WARN),
+        )),
+    ];
+    render_scrollable_paragraph(f, right, "Ayuda de drivers", info, app.detail_scroll);
 }
 
 pub fn draw_confirm(f: &mut Frame, area: Rect, app: &App) {

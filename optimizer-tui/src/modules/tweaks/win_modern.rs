@@ -62,6 +62,53 @@ pub fn catalog(is_win11: bool) -> Vec<Tweak> {
                 "1",
             )],
         },
+        if is_win11 {
+            Tweak {
+                id: "widgets_weather",
+                title: "Desactivar Widgets y clima en la barra de tareas",
+                description: "Desactiva el panel de Widgets y el clima en la barra de tareas mediante política del sistema y ajuste de usuario para que no reaparezca tras actualizaciones.",
+                risk: Risk::Safe,
+                reversible: true,
+                needs_restart: true,
+                in_safe: true,
+                in_recommended: true,
+                actions: vec![
+                    reg_dword(
+                        r"HKLM\SOFTWARE\Policies\Microsoft\Dsh",
+                        "AllowNewsAndInterests",
+                        "0",
+                    ),
+                    reg_dword(
+                        r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced",
+                        "TaskbarDa",
+                        "0",
+                    ),
+                ],
+            }
+        } else {
+            Tweak {
+                id: "widgets_weather",
+                title: "Desactivar Noticias e intereses (clima en la barra)",
+                description: "Desactiva el widget de clima y noticias en la barra de tareas de Windows 10 mediante política del sistema y ajuste de usuario.",
+                risk: Risk::Safe,
+                reversible: true,
+                needs_restart: true,
+                in_safe: true,
+                in_recommended: true,
+                actions: vec![
+                    reg_dword(
+                        r"HKLM\SOFTWARE\Policies\Microsoft\Windows\Windows Feeds",
+                        "EnableFeeds",
+                        "0",
+                    ),
+                    reg_dword(
+                        r"HKCU\Software\Microsoft\Windows\CurrentVersion\Feeds",
+                        "ShellFeedsTaskbarViewMode",
+                        "2",
+                    ),
+                ],
+            }
+        },
         Tweak {
             id: "activity_history",
             title: "No subir el historial de actividad",

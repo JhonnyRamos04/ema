@@ -1,3 +1,4 @@
+use super::optimizer::live_state_badge;
 use super::{is_compact_height, render_scrollable_paragraph, split_responsive, ACCENT, MUTED, OK, WARN};
 use crate::app::App;
 use crate::modules::network_printers::detected_arch;
@@ -212,28 +213,63 @@ pub fn draw_home(f: &mut Frame, area: Rect, app: &App) {
 
 fn profile_preview_lines(app: &App) -> Vec<Line<'static>> {
     let profile = app.profile();
-    let mut lines = vec![
-        Line::from(Span::styled(
-            "Antes de cualquier cambio se crea un punto de restauración",
-            Style::default().fg(OK).bold(),
-        )),
-        Line::from(Span::styled(
-            "para que puedas volver atrás si algo no te convence.",
-            Style::default().fg(MUTED),
-        )),
-        Line::raw(""),
-    ];
+    let mut lines = Vec::new();
+
+    if app.tweak_scan_loading {
+        lines.push(Line::from(Span::styled(
+            "Verificando estado real de optimizaciones en Windows...",
+            Style::default().fg(WARN).bold(),
+        )));
+    } else {
+        let (applied, partial, pending) = app.tweak_summary_counts();
+        let total = applied + partial + pending;
+        if total > 0 {
+            let summary_color = if partial == 0 && pending == 0 {
+                OK
+            } else if applied > 0 {
+                WARN
+            } else {
+                MUTED
+            };
+            lines.push(Line::from(vec![
+                Span::raw("Estado actual en Windows: "),
+                Span::styled(
+                    format!("{applied}/{total} aplicados"),
+                    Style::default().fg(summary_color).bold(),
+                ),
+                Span::styled(
+                    format!(" ({partial} parciales, {pending} pendientes)"),
+                    Style::default().fg(MUTED),
+                ),
+            ]));
+        }
+    }
+    lines.push(Line::raw(""));
+    lines.push(Line::from(Span::styled(
+        "Antes de cualquier cambio se crea un punto de restauración",
+        Style::default().fg(OK).bold(),
+    )));
+    lines.push(Line::from(Span::styled(
+        "para que puedas volver atrás si algo no te convence.",
+        Style::default().fg(MUTED),
+    )));
+    lines.push(Line::raw(""));
 
     if profile == Profile::Custom {
-        lines.push(Line::raw("Verás la lista completa de cambios y"));
-        lines.push(Line::raw("decidirás uno por uno qué aplicar."));
+        lines.push(Line::raw("Verás la lista completa con el estado real"));
+        lines.push(Line::raw("[OK] / [PARC] / [PEND] de cada cambio en Windows."));
     } else {
         lines.push(Line::from(Span::styled("Esta opción va a:", Style::default().bold())));
         let selection = tweaks::default_selection(&app.tweaks, profile);
-        for (t, on) in app.tweaks.iter().zip(selection) {
+        for (i, (t, on)) in app.tweaks.iter().zip(selection).enumerate() {
             if on {
+                let badge = live_state_badge(
+                    app.tweak_states.get(i).and_then(|s| s.as_ref()),
+                    app.tweak_scan_loading,
+                );
                 lines.push(Line::from(vec![
-                    Span::styled("  + ", Style::default().fg(OK)),
+                    Span::raw("  "),
+                    badge,
                     Span::raw(t.title),
                 ]));
             }

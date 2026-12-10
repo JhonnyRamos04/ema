@@ -38,10 +38,16 @@ pub fn draw_ai(f: &mut Frame, area: Rect, app: &App) {
             format!("Turno {}/{}", app.ai_iteration, MAX_ITERATIONS),
             Style::default().fg(ACCENT).bold(),
         );
+        let net_badge = match &app.ai_detected_proxy {
+            Some(_) => Span::styled("Red: Proxy (auto)", Style::default().fg(ACCENT)),
+            None => Span::styled("Red: Directa", Style::default().fg(OK)),
+        };
         f.render_widget(
             Paragraph::new(Line::from(vec![
                 Span::raw(" "),
                 key_badge,
+                Span::raw("  |  "),
+                net_badge,
                 Span::raw("  |  "),
                 iter_badge,
             ]))

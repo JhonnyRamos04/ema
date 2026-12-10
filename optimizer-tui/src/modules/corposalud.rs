@@ -4,7 +4,10 @@
 //! Oracle 10g Client + Centura 1.5 / 2.1 workstations without bundling any
 //! proprietary installers or institutional credentials.
 
-use crate::utils::registry::{apply_registry, is_wow64, needs_reg64_flag, system_tool, RegValueType, RegistryEntry};
+use crate::utils::registry::{
+    apply_registry, hidden_command, is_wow64, needs_reg64_flag, system_tool, RegValueType,
+    RegistryEntry,
+};
 use std::fs;
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
@@ -59,9 +62,53 @@ pub struct CorpoActionResult {
 }
 
 #[derive(Debug, Clone)]
+pub struct CorpoPackageInfo {
+    pub root: PathBuf,
+    pub oracle_iso: Option<PathBuf>,
+    pub centura_15_zip: Option<PathBuf>,
+    pub centura_21_zip: Option<PathBuf>,
+    pub tnsnames: Option<PathBuf>,
+    pub sql_ini_15: Option<PathBuf>,
+    pub sql_ini_21: Option<PathBuf>,
+    pub reg_files: Vec<PathBuf>,
+    pub font_files: Vec<PathBuf>,
+    pub extra_installers: Vec<PathBuf>,
+}
+
+impl CorpoPackageInfo {
+    pub fn summary_line(&self) -> String {
+        let mut parts = Vec::new();
+        if self.oracle_iso.is_some() {
+            parts.push("Oracle 10g ISO".to_string());
+        }
+        if self.centura_15_zip.is_some() {
+            parts.push("Centura 1.5".to_string());
+        }
+        if self.centura_21_zip.is_some() {
+            parts.push("Centura 2.1".to_string());
+        }
+        if self.tnsnames.is_some() {
+            parts.push("tnsnames.ora".to_string());
+        }
+        if !self.font_files.is_empty() {
+            parts.push(format!("{} fuentes", self.font_files.len()));
+        }
+        if !self.extra_installers.is_empty() {
+            parts.push(format!("{} extras", self.extra_installers.len()));
+        }
+        if parts.is_empty() {
+            "Paquete vacío".to_string()
+        } else {
+            parts.join(" + ")
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct CorpoReport {
     pub oracle_home: Option<String>,
     pub centura_dirs: Vec<String>,
+    pub package: Option<CorpoPackageInfo>,
     pub checks: Vec<CorpoCheck>,
 }
 
@@ -128,7 +175,627 @@ pub fn inspect_corposalud(dry_run: bool) -> CorpoReport {
     CorpoReport {
         oracle_home,
         centura_dirs,
+        package: detect_package(),
         checks,
+    }
+}
+
+/// Auto-detects the external `corposalud_pkg` folder next to `ema.exe`, in cwd,
+/// in parent directory, or via `EMA_CORPO_PKG`.
+pub fn detect_package() -> Option<CorpoPackageInfo> {
+    let mut candidates = Vec::new();
+    if let Ok(env_path) = std::env::var("EMA_CORPO_PKG") {
+        let trimmed = env_path.trim();
+        if !trimmed.is_empty() {
+            candidates.push(PathBuf::from(trimmed));
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("corposalud_pkg"));
+            if let Some(parent) = dir.parent() {
+                candidates.push(parent.join("corposalud_pkg"));
+            }
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join("corposalud_pkg"));
+        if let Some(parent) = cwd.parent() {
+            candidates.push(parent.join("corposalud_pkg"));
+        }
+    }
+
+    for root in candidates {
+        if let Some(info) = inspect_package_dir(&root) {
+            return Some(info);
+        }
+    }
+    None
+}
+
+pub fn inspect_package_dir(root: &Path) -> Option<CorpoPackageInfo> {
+    if !root.is_dir() {
+        return None;
+    }
+    let oracle_iso = find_file_ci(root, &["ORACLE10G.iso", "oracle10g.iso"]);
+    let centura_15_zip = find_file_ci(root, &["centura_15.zip"]);
+    let centura_21_zip = find_file_ci(root, &["centura_21.zip"]);
+
+    let cfg_dir = root.join("config");
+    let tnsnames = find_file_ci(&cfg_dir, &["tnsnames.ora"])
+        .or_else(|| find_file_ci(root, &["tnsnames.ora"]));
+    let sql_ini_15 = find_file_ci(&cfg_dir, &["SQL_15.INI", "SQL.INI"])
+        .or_else(|| find_file_ci(root, &["SQL.INI"]));
+    let sql_ini_21 = find_file_ci(&cfg_dir, &["SQL_21.INI", "SQL.INI"])
+        .or_else(|| find_file_ci(root, &["SQL.INI"]));
+
+    let reg_files = collect_files_with_ext(&root.join("reg"), &["reg"]);
+    let font_files = collect_files_with_ext(&root.join("fonts"), &["ttf", "otf", "fon"]);
+    let extra_installers = collect_files_with_ext(&root.join("extras"), &["exe", "msi"]);
+
+    let has_any = oracle_iso.is_some()
+        || centura_15_zip.is_some()
+        || centura_21_zip.is_some()
+        || tnsnames.is_some()
+        || !font_files.is_empty()
+        || !extra_installers.is_empty();
+
+    if !has_any {
+        return None;
+    }
+
+    Some(CorpoPackageInfo {
+        root: root.to_path_buf(),
+        oracle_iso,
+        centura_15_zip,
+        centura_21_zip,
+        tnsnames,
+        sql_ini_15,
+        sql_ini_21,
+        reg_files,
+        font_files,
+        extra_installers,
+    })
+}
+
+fn collect_files_with_ext(dir: &Path, exts: &[&str]) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let Ok(entries) = fs::read_dir(dir) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_file() {
+            if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
+                if exts.iter().any(|wanted| ext.eq_ignore_ascii_case(wanted)) {
+                    out.push(p);
+                }
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Executes the full CORPOSALUD Zero-Touch deployment from `corposalud_pkg`:
+/// 1. Windows prerequisites (.NET 3.5, SMB 1.0, regional, NLS_LANG)
+/// 2. Silent Oracle 10g Client (Administrator) from `ORACLE10G.iso` (if not installed)
+/// 3. `tnsnames.ora` + Oracle `NLS_LANG` (`WOW6432Node`)
+/// 4. Centura 1.5 + 2.1 extraction, `SQL.INI`, `ociw32.dll` neutralization
+/// 5. Centura registry import + Machine `PATH` update
+/// 6. Fonts installation (`C:\Windows\Fonts` + registry)
+/// 7. Optional extras (`doPDF`, `Adobe Reader`)
+pub fn deploy_zero_touch_package(pkg: &CorpoPackageInfo, dry_run: bool) -> Vec<CorpoActionResult> {
+    let mut results = Vec::new();
+
+    // 1. Windows-native prerequisites (.NET 3.5, SMB 1.0, NLS_LANG, regional)
+    results.extend(apply_auto_fixes(dry_run));
+
+    // 2. Oracle 10g Client silent install from ISO
+    if let Some(iso) = &pkg.oracle_iso {
+        if !dry_run && cfg!(target_os = "windows") && detect_oracle_home().is_some() {
+            results.push(CorpoActionResult {
+                title: "Oracle 10g Client (silencioso)".into(),
+                ok: true,
+                detail: "Oracle 10g ya está instalado (se omitió reinstalación).".into(),
+            });
+        } else {
+            results.push(install_oracle_silent_from_iso(iso, dry_run));
+        }
+    }
+
+    // 3. Re-apply Oracle WOW6432Node NLS_LANG & copy tnsnames.ora after Oracle install
+    if let Some(tns_src) = &pkg.tnsnames {
+        results.push(deploy_tnsnames(tns_src, dry_run));
+    }
+    results.push(ensure_oracle_reg_nls_lang(dry_run));
+
+    // 4. Deploy Centura 1.5 & 2.1
+    let mut deployed_centura_dirs = Vec::new();
+    if let Some(zip15) = &pkg.centura_15_zip {
+        let res = extract_zip_to(zip15, Path::new(CENTURA_15_DIR), "Desplegar Centura 1.5", dry_run);
+        if res.ok {
+            deployed_centura_dirs.push(CENTURA_15_DIR.to_string());
+        }
+        results.push(res);
+        if let Some(sql15) = &pkg.sql_ini_15 {
+            results.push(copy_config_file(
+                sql15,
+                &PathBuf::from(CENTURA_15_DIR).join("SQL.INI"),
+                "Copiar SQL.INI (Centura 1.5)",
+                dry_run,
+            ));
+        }
+    }
+
+    if let Some(zip21) = &pkg.centura_21_zip {
+        let target21 = target_centura_21_dir();
+        let res = extract_zip_to(zip21, Path::new(target21), "Desplegar Centura 2.1", dry_run);
+        if res.ok {
+            deployed_centura_dirs.push(target21.to_string());
+        }
+        results.push(res);
+        if let Some(sql21) = &pkg.sql_ini_21 {
+            results.push(copy_config_file(
+                sql21,
+                &PathBuf::from(target21).join("SQL.INI"),
+                "Copiar SQL.INI (Centura 2.1)",
+                dry_run,
+            ));
+        }
+    }
+
+    // Neutralize any ociw32.dll after extraction
+    results.push(neutralize_oci32(dry_run));
+
+    // 5. Import Centura registry files & ensure Machine PATH includes Centura dirs
+    if !pkg.reg_files.is_empty() {
+        results.push(import_centura_reg_files(&pkg.reg_files, dry_run));
+    }
+    if !deployed_centura_dirs.is_empty() {
+        results.push(ensure_machine_path_entries(&deployed_centura_dirs, dry_run));
+    }
+
+    // 6. Install fonts
+    if !pkg.font_files.is_empty() {
+        results.push(install_fonts(&pkg.font_files, dry_run));
+    }
+
+    // 7. Install optional extras (doPDF, Adobe Reader, etc.)
+    for installer in &pkg.extra_installers {
+        results.push(run_extra_installer(installer, dry_run));
+    }
+
+    results
+}
+
+fn target_centura_21_dir() -> &'static str {
+    if is_wow64() || cfg!(target_pointer_width = "64") || Path::new(r"C:\Program Files (x86)").exists() {
+        CENTURA_21_DIR_X64
+    } else {
+        CENTURA_21_DIR_X86
+    }
+}
+
+fn ps_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
+/// Runs a PowerShell script using native 64-bit `WindowsPowerShell\v1.0\powershell.exe`
+/// under WOW64, falling back to `powershell.exe` on PATH.
+fn run_powershell_script(script: &str) -> std::io::Result<std::process::Output> {
+    let ps_path = system_tool(r"WindowsPowerShell\v1.0\powershell.exe");
+    let args = ["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script];
+    match hidden_command(&ps_path).args(args).output() {
+        Ok(out) => Ok(out),
+        Err(_) => hidden_command("powershell.exe").args(args).output(),
+    }
+}
+
+fn install_oracle_silent_from_iso(iso_path: &Path, dry_run: bool) -> CorpoActionResult {
+    let title = "Instalar Oracle 10g Client (silencioso)".to_string();
+    if dry_run || !cfg!(target_os = "windows") {
+        return CorpoActionResult {
+            title,
+            ok: true,
+            detail: format!(
+                "[SIMULADO] Montaría {} y ejecutaría setup.exe -silent -noconfig -ignoreSysPrereqs -waitforcompletion -responseFile admin.rsp",
+                iso_path.display()
+            ),
+        };
+    }
+
+    let iso_q = ps_quote(&iso_path.display().to_string());
+    let script = format!(
+        r#"$ErrorActionPreference='Stop';
+$iso={iso_q};
+$img=Mount-DiskImage -ImagePath $iso -PassThru;
+try {{
+  Start-Sleep -Seconds 2;
+  $drv=(Get-Volume -DiskImage $img | Select-Object -First 1 -ExpandProperty DriveLetter);
+  if (-not $drv) {{ throw 'No se pudo obtener la letra de unidad de la ISO.' }}
+  $root="${{drv}}:\";
+  $rspSrc=Join-Path $root 'install\admin.rsp';
+  if (-not (Test-Path $rspSrc)) {{ $rspSrc=Join-Path $root 'Response\clientAdmin.rsp' }}
+  $rspTmp=Join-Path $env:TEMP 'ema_oracle_admin.rsp';
+  $content=Get-Content -LiteralPath $rspSrc -Raw;
+  $stagePath="${{drv}}:\stage\products.xml";
+  $content=[regex]::Replace($content,'(?m)^FROM_LOCATION=.*$',"FROM_LOCATION=`"$stagePath`"");
+  Set-Content -LiteralPath $rspTmp -Value $content -Encoding ASCII;
+  $setup=Join-Path $root 'install\setup.exe';
+  if (-not (Test-Path $setup)) {{ $setup=Join-Path $root 'setup.exe' }}
+  $p=Start-Process -FilePath $setup -ArgumentList @('-silent','-noconfig','-ignoreSysPrereqs','-waitforcompletion','-responseFile',"`"$rspTmp`"") -Wait -PassThru;
+  if ($p.ExitCode -ne 0) {{ throw "setup.exe termino con codigo $($p.ExitCode)" }}
+}} finally {{
+  Dismount-DiskImage -ImagePath $iso -ErrorAction SilentlyContinue | Out-Null
+}}"#
+    );
+
+    match run_powershell_script(&script) {
+        Ok(out) if out.status.success() => CorpoActionResult {
+            title,
+            ok: true,
+            detail: format!("Oracle 10g Client instalado en {DEFAULT_ORACLE_HOME}."),
+        },
+        Ok(out) => {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let short = err.lines().next().unwrap_or("Error al instalar Oracle 10g").to_string();
+            CorpoActionResult {
+                title,
+                ok: false,
+                detail: short,
+            }
+        }
+        Err(e) => CorpoActionResult {
+            title,
+            ok: false,
+            detail: format!("No se pudo ejecutar PowerShell para Oracle 10g: {e}"),
+        },
+    }
+}
+
+fn ensure_oracle_reg_nls_lang(dry_run: bool) -> CorpoActionResult {
+    let title = "Registro Oracle NLS_LANG (post-instalación)".to_string();
+    if dry_run || !cfg!(target_os = "windows") {
+        return CorpoActionResult {
+            title,
+            ok: true,
+            detail: format!("[SIMULADO] NLS_LANG={EXPECTED_NLS_LANG} en clave Oracle"),
+        };
+    }
+    let reg_path = if reg_key_exists(ORACLE_WOW64_REG_PATH) {
+        Some(ORACLE_WOW64_REG_PATH)
+    } else if reg_key_exists(ORACLE_NATIVE_REG_PATH) {
+        Some(ORACLE_NATIVE_REG_PATH)
+    } else {
+        None
+    };
+    let Some(path) = reg_path else {
+        return CorpoActionResult {
+            title,
+            ok: true,
+            detail: "Clave de registro Oracle aún no encontrada (revisa si Oracle terminó de instalar).".into(),
+        };
+    };
+    let entry = RegistryEntry {
+        path,
+        name: "NLS_LANG",
+        value: EXPECTED_NLS_LANG,
+        value_type: RegValueType::String,
+    };
+    match apply_registry(&entry, false) {
+        Ok(msg) => CorpoActionResult { title, ok: true, detail: msg },
+        Err(e) => CorpoActionResult { title, ok: false, detail: e },
+    }
+}
+
+fn deploy_tnsnames(src: &Path, dry_run: bool) -> CorpoActionResult {
+    let title = "Copiar tnsnames.ora a Oracle".to_string();
+    let oracle_home = if dry_run || !cfg!(target_os = "windows") {
+        DEFAULT_ORACLE_HOME.to_string()
+    } else {
+        detect_oracle_home().unwrap_or_else(|| DEFAULT_ORACLE_HOME.to_string())
+    };
+    let dest = PathBuf::from(&oracle_home)
+        .join("NETWORK")
+        .join("ADMIN")
+        .join("tnsnames.ora");
+    copy_config_file(src, &dest, &title, dry_run)
+}
+
+fn copy_config_file(src: &Path, dest: &Path, title: &str, dry_run: bool) -> CorpoActionResult {
+    if dry_run || !cfg!(target_os = "windows") {
+        return CorpoActionResult {
+            title: title.into(),
+            ok: true,
+            detail: format!("[SIMULADO] {} -> {}", src.display(), dest.display()),
+        };
+    }
+    if let Some(parent) = dest.parent() {
+        if let Err(e) = fs::create_dir_all(parent) {
+            return CorpoActionResult {
+                title: title.into(),
+                ok: false,
+                detail: format!("No se pudo crear {}: {e}", parent.display()),
+            };
+        }
+    }
+    match fs::copy(src, dest) {
+        Ok(_) => CorpoActionResult {
+            title: title.into(),
+            ok: true,
+            detail: format!("Copiado en {}", dest.display()),
+        },
+        Err(e) => CorpoActionResult {
+            title: title.into(),
+            ok: false,
+            detail: format!("Error copiando a {}: {e}", dest.display()),
+        },
+    }
+}
+
+fn extract_zip_to(zip_path: &Path, dest_dir: &Path, title: &str, dry_run: bool) -> CorpoActionResult {
+    if dry_run || !cfg!(target_os = "windows") {
+        return CorpoActionResult {
+            title: title.into(),
+            ok: true,
+            detail: format!("[SIMULADO] Extraería {} -> {}", zip_path.display(), dest_dir.display()),
+        };
+    }
+
+    let zip_q = ps_quote(&zip_path.display().to_string());
+    let dest_q = ps_quote(&dest_dir.display().to_string());
+    let script = format!(
+        r#"$ErrorActionPreference='Stop';
+Add-Type -AssemblyName System.IO.Compression.FileSystem;
+$dest={dest_q};
+New-Item -ItemType Directory -Path $dest -Force | Out-Null;
+$zip=[System.IO.Compression.ZipFile]::OpenRead({zip_q});
+try {{
+  foreach ($entry in $zip.Entries) {{
+    $target=Join-Path $dest $entry.FullName;
+    if ([string]::IsNullOrEmpty($entry.Name)) {{
+      New-Item -ItemType Directory -Path $target -Force | Out-Null;
+    }} else {{
+      $parent=Split-Path -Parent $target;
+      if ($parent) {{ New-Item -ItemType Directory -Path $parent -Force | Out-Null; }}
+      if (Test-Path -LiteralPath $target) {{ (Get-Item -LiteralPath $target -Force).Attributes='Normal'; }}
+      [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry,$target,$true);
+    }}
+  }}
+}} finally {{
+  $zip.Dispose();
+}}"#
+    );
+
+    match run_powershell_script(&script) {
+        Ok(out) if out.status.success() => CorpoActionResult {
+            title: title.into(),
+            ok: true,
+            detail: format!("Extraído correctamente en {}", dest_dir.display()),
+        },
+        Ok(out) => {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            CorpoActionResult {
+                title: title.into(),
+                ok: false,
+                detail: err.lines().next().unwrap_or("Error al descomprimir ZIP").to_string(),
+            }
+        }
+        Err(e) => CorpoActionResult {
+            title: title.into(),
+            ok: false,
+            detail: format!("No se pudo ejecutar PowerShell: {e}"),
+        },
+    }
+}
+
+fn import_centura_reg_files(reg_files: &[PathBuf], dry_run: bool) -> CorpoActionResult {
+    let title = "Importar registro de Centura".to_string();
+    if dry_run || !cfg!(target_os = "windows") {
+        return CorpoActionResult {
+            title,
+            ok: true,
+            detail: format!("[SIMULADO] Importaría {} archivo(s) .reg", reg_files.len()),
+        };
+    }
+
+    let mut imported = 0usize;
+    let mut errors = Vec::new();
+    for rf in reg_files {
+        let mut cmd = hidden_command(system_tool("reg.exe"));
+        cmd.args(["import", &rf.display().to_string()]);
+        if is_wow64() {
+            cmd.arg("/reg:64");
+        }
+        match cmd.output() {
+            Ok(out) if out.status.success() => imported += 1,
+            Ok(out) => {
+                let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                errors.push(format!("{}: {err}", rf.display()));
+            }
+            Err(e) => errors.push(format!("{}: {e}", rf.display())),
+        }
+    }
+
+    if errors.is_empty() {
+        CorpoActionResult {
+            title,
+            ok: true,
+            detail: format!("Importados {imported} archivo(s) de registro."),
+        }
+    } else {
+        CorpoActionResult {
+            title,
+            ok: false,
+            detail: errors.join(" | "),
+        }
+    }
+}
+
+fn ensure_machine_path_entries(dirs: &[String], dry_run: bool) -> CorpoActionResult {
+    let title = "Agregar Centura al PATH del sistema".to_string();
+    if dry_run || !cfg!(target_os = "windows") {
+        return CorpoActionResult {
+            title,
+            ok: true,
+            detail: format!("[SIMULADO] PATH += {}", dirs.join(";")),
+        };
+    }
+
+    let dirs_array = dirs
+        .iter()
+        .map(|d| ps_quote(d))
+        .collect::<Vec<_>>()
+        .join(",");
+    let script = format!(
+        r#"$ErrorActionPreference='Stop';
+$cur=[Environment]::GetEnvironmentVariable('Path','Machine');
+$parts=@($cur -split ';' | Where-Object {{ $_ -and $_.Trim() -ne '' }});
+$changed=$false;
+foreach ($d in @({dirs_array})) {{
+  if (-not ($parts | Where-Object {{ $_.TrimEnd('\') -ieq $d.TrimEnd('\') }})) {{
+    $parts += $d;
+    $changed=$true;
+  }}
+}}
+if ($changed) {{
+  [Environment]::SetEnvironmentVariable('Path', ($parts -join ';'), 'Machine');
+}}"#
+    );
+
+    match run_powershell_script(&script) {
+        Ok(out) if out.status.success() => CorpoActionResult {
+            title,
+            ok: true,
+            detail: format!("PATH verificado/actualizado: {}", dirs.join("; ")),
+        },
+        Ok(out) => {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            CorpoActionResult {
+                title,
+                ok: false,
+                detail: err.lines().next().unwrap_or("Error actualizando PATH").to_string(),
+            }
+        }
+        Err(e) => CorpoActionResult {
+            title,
+            ok: false,
+            detail: format!("No se pudo ejecutar PowerShell: {e}"),
+        },
+    }
+}
+
+fn install_fonts(font_files: &[PathBuf], dry_run: bool) -> CorpoActionResult {
+    let title = "Instalar fuentes CORPOSALUD".to_string();
+    if dry_run || !cfg!(target_os = "windows") {
+        return CorpoActionResult {
+            title,
+            ok: true,
+            detail: format!("[SIMULADO] Instalaría {} fuente(s) en C:\\Windows\\Fonts", font_files.len()),
+        };
+    }
+
+    let mut installed = 0usize;
+    let mut errors = Vec::new();
+    let win_fonts = PathBuf::from(r"C:\Windows\Fonts");
+    for src in font_files {
+        let Some(fname) = src.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let dest = win_fonts.join(fname);
+        if let Err(e) = fs::copy(src, &dest) {
+            errors.push(format!("{fname}: {e}"));
+            continue;
+        }
+        let reg_name = format!(
+            "{} (TrueType)",
+            src.file_stem().and_then(|s| s.to_str()).unwrap_or(fname)
+        );
+        let mut cmd = hidden_command(system_tool("reg.exe"));
+        cmd.args([
+            "add",
+            r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts",
+            "/v",
+            &reg_name,
+            "/t",
+            "REG_SZ",
+            "/d",
+            fname,
+            "/f",
+        ]);
+        if is_wow64() {
+            cmd.arg("/reg:64");
+        }
+        match cmd.output() {
+            Ok(out) if out.status.success() => installed += 1,
+            Ok(out) => errors.push(format!("{fname}: {}", String::from_utf8_lossy(&out.stderr).trim())),
+            Err(e) => errors.push(format!("{fname}: {e}")),
+        }
+    }
+
+    if errors.is_empty() {
+        CorpoActionResult {
+            title,
+            ok: true,
+            detail: format!("{installed} fuente(s) instaladas y registradas."),
+        }
+    } else {
+        CorpoActionResult {
+            title,
+            ok: false,
+            detail: errors.join(" | "),
+        }
+    }
+}
+
+fn run_extra_installer(path: &Path, dry_run: bool) -> CorpoActionResult {
+    let fname = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("instalador")
+        .to_string();
+    let title = format!("Instalar complemento ({fname})");
+    if dry_run || !cfg!(target_os = "windows") {
+        return CorpoActionResult {
+            title,
+            ok: true,
+            detail: format!("[SIMULADO] Ejecutaría instalador silencioso {}", path.display()),
+        };
+    }
+
+    let lower = fname.to_ascii_lowercase();
+    let status = if lower.ends_with(".msi") {
+        hidden_command(system_tool("msiexec.exe"))
+            .args(["/i", &path.display().to_string(), "/qn", "/norestart"])
+            .output()
+    } else if lower.contains("adobe") || lower.contains("acrobat") || lower.contains("reader") {
+        hidden_command(path)
+            .args(["/sAll", "/rs", "/rps", "/msi", "EULA_ACCEPT=YES"])
+            .output()
+    } else {
+        // Inno Setup / doPDF standard silent flags
+        hidden_command(path)
+            .args(["/VERYSILENT", "/NORESTART"])
+            .output()
+    };
+
+    match status {
+        Ok(out) if out.status.success() || out.status.code() == Some(3010) => CorpoActionResult {
+            title,
+            ok: true,
+            detail: "Instalado correctamente.".into(),
+        },
+        Ok(out) => CorpoActionResult {
+            title,
+            ok: false,
+            detail: format!("Código de salida: {}", out.status.code().unwrap_or(-1)),
+        },
+        Err(e) => CorpoActionResult {
+            title,
+            ok: false,
+            detail: format!("No se pudo ejecutar {fname}: {e}"),
+        },
     }
 }
 
@@ -822,6 +1489,7 @@ fn simulated_report() -> CorpoReport {
     CorpoReport {
         oracle_home: Some(DEFAULT_ORACLE_HOME.into()),
         centura_dirs: vec![CENTURA_15_DIR.into(), CENTURA_21_DIR_X64.into()],
+        package: detect_package(),
         checks: vec![
             CorpoCheck {
                 title: ".NET Framework 3.5 (2.0 / 3.0)",
@@ -930,5 +1598,32 @@ mod tests {
         let fixes = apply_auto_fixes(true);
         assert!(fixes.len() >= 6);
         assert!(fixes.iter().all(|r| r.ok));
+    }
+
+    #[test]
+    fn dry_run_zero_touch_deploy_runs_all_steps_cleanly() {
+        let pkg = CorpoPackageInfo {
+            root: PathBuf::from("/tmp/fake_pkg"),
+            oracle_iso: Some(PathBuf::from("/tmp/fake_pkg/ORACLE10G.iso")),
+            centura_15_zip: Some(PathBuf::from("/tmp/fake_pkg/centura_15.zip")),
+            centura_21_zip: Some(PathBuf::from("/tmp/fake_pkg/centura_21.zip")),
+            tnsnames: Some(PathBuf::from("/tmp/fake_pkg/config/tnsnames.ora")),
+            sql_ini_15: Some(PathBuf::from("/tmp/fake_pkg/config/SQL_15.INI")),
+            sql_ini_21: Some(PathBuf::from("/tmp/fake_pkg/config/SQL_21.INI")),
+            reg_files: vec![PathBuf::from("/tmp/fake_pkg/reg/centura_hkcu.reg")],
+            font_files: vec![
+                PathBuf::from("/tmp/fake_pkg/fonts/BOD_CR.TTF"),
+                PathBuf::from("/tmp/fake_pkg/fonts/barcoding.ttf"),
+            ],
+            extra_installers: vec![],
+        };
+        assert!(pkg.summary_line().contains("Oracle 10g ISO"));
+        assert!(pkg.summary_line().contains("Centura 1.5"));
+        assert!(pkg.summary_line().contains("Centura 2.1"));
+        assert!(pkg.summary_line().contains("2 fuentes"));
+
+        let res = deploy_zero_touch_package(&pkg, true);
+        assert!(res.len() >= 15);
+        assert!(res.iter().all(|r| r.ok));
     }
 }
