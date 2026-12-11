@@ -48,7 +48,31 @@ function Compress-CleanDirectory {
     New-Item -ItemType Directory -Path $tempStage -Force | Out-Null
 
     try {
-        Copy-Item -Path (Join-Path $SourceDir "*") -Destination $tempStage -Recurse -Force
+        # Copy directory tree resiliently so a single AV-quarantined/locked file (e.g. daemon32.exe)
+        # never aborts the entire capture.
+        $skippedFiles = 0
+        $srcRoot = (Resolve-Path -LiteralPath $SourceDir).Path.TrimEnd('\')
+        Get-ChildItem -LiteralPath $srcRoot -Recurse -Force -ErrorAction SilentlyContinue | ForEach-Object {
+            $rel = $_.FullName.Substring($srcRoot.Length).TrimStart('\')
+            $destPath = Join-Path $tempStage $rel
+            if ($_.PSIsContainer) {
+                New-Item -ItemType Directory -Path $destPath -Force -ErrorAction SilentlyContinue | Out-Null
+            } else {
+                $parentDir = Split-Path -Parent $destPath
+                if ($parentDir -and -not (Test-Path -LiteralPath $parentDir)) {
+                    New-Item -ItemType Directory -Path $parentDir -Force -ErrorAction SilentlyContinue | Out-Null
+                }
+                try {
+                    Copy-Item -LiteralPath $_.FullName -Destination $destPath -Force -ErrorAction Stop
+                } catch {
+                    $skippedFiles++
+                    Write-Warn "Omitido (bloqueado/antivirus/no legible): $rel"
+                }
+            }
+        }
+        if ($skippedFiles -gt 0) {
+            Write-Warn "Total de archivos omitidos en ${SourceDir}: $skippedFiles"
+        }
 
         # Strip conflicting Oracle DLLs from the captured Centura image
         foreach ($badName in $ExcludeFileNames) {
@@ -110,20 +134,22 @@ Write-Host ""
 $regDir    = Join-Path $OutDir "reg"
 $configDir = Join-Path $OutDir "config"
 $fontsDir  = Join-Path $OutDir "fonts"
+$dllsDir   = Join-Path $OutDir "dlls"
 $extrasDir = Join-Path $OutDir "extras"
 
-foreach ($d in @($OutDir, $regDir, $configDir, $fontsDir, $extrasDir)) {
+foreach ($d in @($OutDir, $regDir, $configDir, $fontsDir, $dllsDir, $extrasDir)) {
     New-Item -ItemType Directory -Path $d -Force | Out-Null
 }
 
 $manifest = [ordered]@{
-    schema_version  = 1
+    schema_version  = 2
     captured_at_utc = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
     source_machine  = $env:COMPUTERNAME
     centura_15      = $null
     centura_21      = $null
     registry_files  = @()
     config_files    = @()
+    runtime_dlls    = @()
     fonts_count     = 0
 }
 
@@ -234,6 +260,43 @@ if ($fontsCopied -gt 0) {
 } else {
     Write-Warn "No se encontraron fuentes conocidas en C:\Windows\Fonts. Copia tus .ttf de ADMON dentro de fonts\."
 }
+
+# 6b. Capture 32-bit legacy runtime DLLs required by Centura 1.5 / 2.1
+Write-Step "Capturando DLLs de runtime 32-bit (MSVCP50, MSVCP60, CTL3D32, VC++ legacy)..."
+$sys32Dir = if (Test-Path "C:\Windows\SysWOW64") { "C:\Windows\SysWOW64" } else { "C:\Windows\System32" }
+$dllSearchDirs = @($sys32Dir, "C:\Centura", "C:\Program Files (x86)\Centura", "C:\Program Files\Centura") |
+    Where-Object { Test-Path $_ }
+$runtimeDllNames = @(
+    "msvcp50.dll",
+    "msvcp60.dll",
+    "msvcrt20.dll",
+    "msvcrt40.dll",
+    "msvcirt.dll",
+    "mfc42.dll",
+    "ctl3d32.dll",
+    "olepro32.dll",
+    "cbtti15.dll"
+)
+$dllsCopied = 0
+foreach ($dllName in $runtimeDllNames) {
+    $found = $null
+    foreach ($dir in $dllSearchDirs) {
+        $candidate = Join-Path $dir $dllName
+        if (Test-Path -LiteralPath $candidate) {
+            $found = $candidate
+            break
+        }
+    }
+    if ($found) {
+        Copy-Item -LiteralPath $found -Destination (Join-Path $dllsDir $dllName) -Force
+        $manifest.runtime_dlls += "dlls/$dllName"
+        $dllsCopied++
+        Write-Ok "Capturada $dllName desde $found"
+    } else {
+        Write-Warn "No se encontro $dllName en las rutas del sistema."
+    }
+}
+Write-Ok "$dllsCopied DLL(s) de runtime copiadas a dlls\."
 
 # 7. Write manifest.json
 $manifestPath = Join-Path $OutDir "manifest.json"

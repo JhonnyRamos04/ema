@@ -81,6 +81,7 @@ pub struct CorpoPackageInfo {
     pub sql_ini_21: Option<PathBuf>,
     pub reg_files: Vec<PathBuf>,
     pub font_files: Vec<PathBuf>,
+    pub dll_files: Vec<PathBuf>,
     pub extra_installers: Vec<PathBuf>,
 }
 
@@ -101,6 +102,9 @@ impl CorpoPackageInfo {
         }
         if !self.font_files.is_empty() {
             parts.push(format!("{} fuentes", self.font_files.len()));
+        }
+        if !self.dll_files.is_empty() {
+            parts.push(format!("{} DLLs", self.dll_files.len()));
         }
         if !self.extra_installers.is_empty() {
             parts.push(format!("{} extras", self.extra_installers.len()));
@@ -168,13 +172,14 @@ pub fn inspect_corposalud(dry_run: bool) -> CorpoReport {
     let oracle_home = detect_oracle_home();
     let centura_dirs = detect_centura_dirs();
 
-    let mut checks = Vec::with_capacity(11);
+    let mut checks = Vec::with_capacity(12);
     checks.push(check_netfx3());
     checks.push(check_oracle_client(oracle_home.as_deref()));
     checks.push(check_tnsnames(oracle_home.as_deref()));
     checks.push(check_nls_lang(oracle_home.is_some()));
     checks.push(check_centura_15());
     checks.push(check_centura_21());
+    checks.push(check_centura_runtime_dlls(&centura_dirs));
     checks.push(check_oci32_conflict(&centura_dirs));
     checks.push(check_smb1());
     checks.push(check_regional());
@@ -240,6 +245,7 @@ pub fn inspect_package_dir(root: &Path) -> Option<CorpoPackageInfo> {
 
     let reg_files = collect_files_with_ext(&root.join("reg"), &["reg"]);
     let font_files = collect_files_with_ext(&root.join("fonts"), &["ttf", "otf", "fon"]);
+    let dll_files = collect_files_with_ext(&root.join("dlls"), &["dll"]);
     let extra_installers = collect_files_with_ext(&root.join("extras"), &["exe", "msi"]);
 
     let has_any = oracle_iso.is_some()
@@ -247,6 +253,7 @@ pub fn inspect_package_dir(root: &Path) -> Option<CorpoPackageInfo> {
         || centura_21_zip.is_some()
         || tnsnames.is_some()
         || !font_files.is_empty()
+        || !dll_files.is_empty()
         || !extra_installers.is_empty();
 
     if !has_any {
@@ -263,6 +270,7 @@ pub fn inspect_package_dir(root: &Path) -> Option<CorpoPackageInfo> {
         sql_ini_21,
         reg_files,
         font_files,
+        dll_files,
         extra_installers,
     })
 }
@@ -320,6 +328,7 @@ pub fn deploy_zero_touch_package_with_log<F: FnMut(usize, usize, &str)>(
         + usize::from(!pkg.reg_files.is_empty())
         + usize::from(pkg.centura_15_zip.is_some() || pkg.centura_21_zip.is_some())
         + usize::from(!pkg.font_files.is_empty())
+        + usize::from(!pkg.dll_files.is_empty())
         + pkg.extra_installers.len();
     if total == 0 {
         total = 1;
@@ -429,6 +438,13 @@ pub fn deploy_zero_touch_package_with_log<F: FnMut(usize, usize, &str)>(
     if !pkg.font_files.is_empty() {
         on_progress(done, total, "[..] Instalando fuentes CORPOSALUD...");
         let r = install_fonts(&pkg.font_files, dry_run);
+        push_res(r, &mut results, &mut done, &mut on_progress);
+    }
+
+    // 6b. Deploy 32-bit legacy runtime DLLs (MSVCP50, MSVCP60, CTL3D32, VC++ legacy)
+    if !pkg.dll_files.is_empty() {
+        on_progress(done, total, "[..] Instalando DLLs de runtime 32-bit (MSVCP50/VC++)...");
+        let r = deploy_runtime_dlls(&pkg.dll_files, dry_run);
         push_res(r, &mut results, &mut done, &mut on_progress);
     }
 
@@ -1101,8 +1117,89 @@ try {{
     }
 }
 
+fn reg_set_sz(path: &str, name: &str, value: &str, dry_run: bool) -> Result<String, String> {
+    let preview = format!("reg add \"{path}\" /v \"{name}\" /t REG_SZ /d \"{value}\" /f");
+    if dry_run || !cfg!(target_os = "windows") {
+        return Ok(format!("[SIMULADO] {preview}"));
+    }
+    let mut cmd = hidden_command(system_tool("reg.exe"));
+    cmd.args(["add", path, "/v", name, "/t", "REG_SZ", "/d", value, "/f"]);
+    if needs_reg64_flag(path, is_wow64()) {
+        cmd.arg("/reg:64");
+    }
+    match cmd.output() {
+        Ok(out) if out.status.success() => Ok(format!("{path}\\{name} = {value}")),
+        Ok(out) => {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            Err(if err.is_empty() {
+                format!("Error escribiendo {path}\\{name}")
+            } else {
+                err
+            })
+        }
+        Err(e) => Err(format!("No se pudo ejecutar reg.exe: {e}")),
+    }
+}
+
+/// Parses `reg query <ORACLE_ROOT>` output to discover all Oracle home subkeys
+/// (e.g. `KEY_OraClient10g_home1`, `KEY_OraClient10g_home2`, `HOME0`).
+pub fn parse_oracle_subkeys(stdout: &str) -> Vec<String> {
+    let mut keys = Vec::new();
+    for raw in stdout.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let normalized = if let Some(rest) = line.strip_prefix("HKEY_LOCAL_MACHINE\\") {
+            format!("HKLM\\{rest}")
+        } else if line.starts_with("HKLM\\") {
+            line.to_string()
+        } else {
+            continue;
+        };
+        if let Some(leaf) = normalized.rsplit('\\').next() {
+            let upper = leaf.to_ascii_uppercase();
+            if upper.starts_with("KEY_") || upper.starts_with("HOME") {
+                if !keys.iter().any(|k: &String| k.eq_ignore_ascii_case(&normalized)) {
+                    keys.push(normalized);
+                }
+            }
+        }
+    }
+    keys
+}
+
+fn detect_oracle_reg_keys() -> Vec<String> {
+    let mut keys = Vec::new();
+    for root in [ORACLE_WOW64_ROOT_REG, ORACLE_NATIVE_ROOT_REG] {
+        let mut cmd = hidden_command(system_tool("reg.exe"));
+        cmd.args(["query", root]);
+        if needs_reg64_flag(root, is_wow64()) {
+            cmd.arg("/reg:64");
+        }
+        if let Ok(out) = cmd.output() {
+            if out.status.success() {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                for k in parse_oracle_subkeys(&stdout) {
+                    if !keys.iter().any(|existing: &String| existing.eq_ignore_ascii_case(&k)) {
+                        keys.push(k);
+                    }
+                }
+            }
+        }
+    }
+    for fallback in [ORACLE_WOW64_REG_PATH, ORACLE_NATIVE_REG_PATH] {
+        if reg_key_exists(fallback)
+            && !keys.iter().any(|k| k.eq_ignore_ascii_case(fallback))
+        {
+            keys.push(fallback.to_string());
+        }
+    }
+    keys
+}
+
 fn ensure_oracle_reg_nls_lang(dry_run: bool) -> CorpoActionResult {
-    let title = "Registro Oracle NLS_LANG (post-instalación)".to_string();
+    let title = "Registro Oracle NLS_LANG (WOW6432Node)".to_string();
     if dry_run || !cfg!(target_os = "windows") {
         return CorpoActionResult {
             title,
@@ -1110,29 +1207,113 @@ fn ensure_oracle_reg_nls_lang(dry_run: bool) -> CorpoActionResult {
             detail: format!("[SIMULADO] NLS_LANG={EXPECTED_NLS_LANG} en clave Oracle"),
         };
     }
-    let reg_path = if reg_key_exists(ORACLE_WOW64_REG_PATH) {
-        Some(ORACLE_WOW64_REG_PATH)
-    } else if reg_key_exists(ORACLE_NATIVE_REG_PATH) {
-        Some(ORACLE_NATIVE_REG_PATH)
-    } else {
-        None
-    };
-    let Some(path) = reg_path else {
+
+    let mut targets = detect_oracle_reg_keys();
+    if targets.is_empty() && detect_oracle_home().is_some() {
+        let default_key = if is_wow64()
+            || cfg!(target_pointer_width = "64")
+            || Path::new(r"C:\Windows\SysWOW64").exists()
+        {
+            ORACLE_WOW64_REG_PATH
+        } else {
+            ORACLE_NATIVE_REG_PATH
+        };
+        targets.push(default_key.to_string());
+    }
+
+    if targets.is_empty() {
         return CorpoActionResult {
             title,
             ok: true,
-            detail: "Clave de registro Oracle aún no encontrada (revisa si Oracle terminó de instalar).".into(),
+            detail: "Oracle 10g aún no está instalado (se omitió; re-ejecuta tras instalar Oracle).".into(),
         };
+    }
+
+    let mut applied = Vec::new();
+    let mut errors = Vec::new();
+    for key in &targets {
+        match reg_set_sz(key, "NLS_LANG", EXPECTED_NLS_LANG, false) {
+            Ok(_) => applied.push(key.clone()),
+            Err(e) => errors.push(format!("{key}: {e}")),
+        }
+    }
+
+    if errors.is_empty() {
+        CorpoActionResult {
+            title,
+            ok: true,
+            detail: format!("NLS_LANG configurado en: {}", applied.join(", ")),
+        }
+    } else {
+        CorpoActionResult {
+            title,
+            ok: false,
+            detail: errors.join(" | "),
+        }
+    }
+}
+
+fn deploy_runtime_dlls(dll_files: &[PathBuf], dry_run: bool) -> CorpoActionResult {
+    let title = "Instalar DLLs runtime 32-bit (MSVCP50 / VC++ legacy)".to_string();
+    if dry_run || !cfg!(target_os = "windows") {
+        return CorpoActionResult {
+            title,
+            ok: true,
+            detail: format!(
+                "[SIMULADO] Copiaría {} DLL(s) a SysWOW64/System32",
+                dll_files.len()
+            ),
+        };
+    }
+
+    let sys_dir = if Path::new(r"C:\Windows\SysWOW64").is_dir() {
+        PathBuf::from(r"C:\Windows\SysWOW64")
+    } else {
+        PathBuf::from(r"C:\Windows\System32")
     };
-    let entry = RegistryEntry {
-        path,
-        name: "NLS_LANG",
-        value: EXPECTED_NLS_LANG,
-        value_type: RegValueType::String,
-    };
-    match apply_registry(&entry, false) {
-        Ok(msg) => CorpoActionResult { title, ok: true, detail: msg },
-        Err(e) => CorpoActionResult { title, ok: false, detail: e },
+
+    let mut copied = 0usize;
+    let mut skipped = 0usize;
+    let mut errors = Vec::new();
+
+    for src in dll_files {
+        let Some(fname) = src.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if fname.eq_ignore_ascii_case("ociw32.dll") || fname.eq_ignore_ascii_case("oci32.dll") {
+            continue;
+        }
+        // cbtti15.dll belongs in C:\Centura as well as system dir
+        if fname.eq_ignore_ascii_case("cbtti15.dll") && Path::new(CENTURA_15_DIR).is_dir() {
+            let _ = fs::copy(src, PathBuf::from(CENTURA_15_DIR).join(fname));
+        }
+
+        let dest = sys_dir.join(fname);
+        if dest.exists() {
+            skipped += 1;
+            continue;
+        }
+        match fs::copy(src, &dest) {
+            Ok(_) => copied += 1,
+            Err(e) => errors.push(format!("{fname}: {e}")),
+        }
+    }
+
+    if errors.is_empty() {
+        CorpoActionResult {
+            title,
+            ok: true,
+            detail: format!(
+                "{copied} DLL(s) instaladas en {}, {skipped} ya presentes.",
+                sys_dir.display()
+            ),
+        }
+    } else {
+        CorpoActionResult {
+            title,
+            ok: false,
+            detail: errors.join(" | "),
+        }
     }
 }
 
@@ -1502,42 +1683,9 @@ pub fn apply_auto_fixes_with_log<F: FnMut(usize, usize, &str)>(
     };
     report_res(r, &mut results, &mut done, &mut on_progress);
 
-    // 3. Oracle WOW6432Node NLS_LANG (when Oracle key exists or in dry-run)
+    // 3. Oracle WOW6432Node NLS_LANG (auto-discovers all Oracle home keys)
     on_progress(done, total, "[..] Verificando NLS_LANG en registro Oracle...");
-    let oracle_reg_path = if dry_run || reg_key_exists(ORACLE_WOW64_REG_PATH) {
-        Some(ORACLE_WOW64_REG_PATH)
-    } else if reg_key_exists(ORACLE_NATIVE_REG_PATH) {
-        Some(ORACLE_NATIVE_REG_PATH)
-    } else {
-        None
-    };
-
-    let r = if let Some(reg_path) = oracle_reg_path {
-        let entry = RegistryEntry {
-            path: reg_path,
-            name: "NLS_LANG",
-            value: EXPECTED_NLS_LANG,
-            value_type: RegValueType::String,
-        };
-        match apply_registry(&entry, dry_run) {
-            Ok(msg) => CorpoActionResult {
-                title: "Registro Oracle NLS_LANG (WOW6432Node)".into(),
-                ok: true,
-                detail: msg,
-            },
-            Err(e) => CorpoActionResult {
-                title: "Registro Oracle NLS_LANG (WOW6432Node)".into(),
-                ok: false,
-                detail: e,
-            },
-        }
-    } else {
-        CorpoActionResult {
-            title: "Registro Oracle NLS_LANG (WOW6432Node)".into(),
-            ok: true,
-            detail: "Clave Oracle aún no existe (se omitió; re-ejecuta tras instalar Oracle 10g).".into(),
-        }
-    };
+    let r = ensure_oracle_reg_nls_lang(dry_run);
     report_res(r, &mut results, &mut done, &mut on_progress);
 
     // 4. Neutralize ociw32.dll -> ociw32.dll.bak in detected Centura folders
@@ -1855,11 +2003,20 @@ fn check_tnsnames(oracle_home: Option<&str>) -> CorpoCheck {
 
 fn check_nls_lang(oracle_installed: bool) -> CorpoCheck {
     let env_val = reg_query_value(ENV_REG_PATH, "NLS_LANG");
-    let ora_val = reg_query_value(ORACLE_WOW64_REG_PATH, "NLS_LANG")
+    let ora_keys = detect_oracle_reg_keys();
+    let ora_val = ora_keys
+        .iter()
+        .find_map(|k| reg_query_value(k, "NLS_LANG"))
+        .or_else(|| reg_query_value(ORACLE_WOW64_REG_PATH, "NLS_LANG"))
         .or_else(|| reg_query_value(ORACLE_NATIVE_REG_PATH, "NLS_LANG"));
 
     let env_ok = env_val.as_deref() == Some(EXPECTED_NLS_LANG);
-    let ora_ok = !oracle_installed || ora_val.as_deref() == Some(EXPECTED_NLS_LANG);
+    let ora_ok = !oracle_installed
+        || (!ora_keys.is_empty()
+            && ora_keys
+                .iter()
+                .all(|k| reg_query_value(k, "NLS_LANG").as_deref() == Some(EXPECTED_NLS_LANG)))
+        || ora_val.as_deref() == Some(EXPECTED_NLS_LANG);
 
     if env_ok && ora_ok {
         CorpoCheck {
@@ -1885,6 +2042,53 @@ fn check_nls_lang(oracle_installed: bool) -> CorpoCheck {
             ),
             recommendation: "Presiona A para corregir automáticamente en Sistema y WOW6432Node.".into(),
             auto_fixable: true,
+        }
+    }
+}
+
+fn check_centura_runtime_dlls(centura_dirs: &[String]) -> CorpoCheck {
+    const REQUIRED_DLLS: &[&str] = &[
+        "msvcp50.dll",
+        "msvcp60.dll",
+        "ctl3d32.dll",
+        "mfc42.dll",
+        "msvcirt.dll",
+        "msvcrt40.dll",
+    ];
+    let mut search_dirs: Vec<PathBuf> = Vec::new();
+    if Path::new(r"C:\Windows\SysWOW64").is_dir() {
+        search_dirs.push(PathBuf::from(r"C:\Windows\SysWOW64"));
+    }
+    search_dirs.push(PathBuf::from(r"C:\Windows\System32"));
+    for d in centura_dirs {
+        search_dirs.push(PathBuf::from(d));
+    }
+
+    let mut missing = Vec::new();
+    for dll in REQUIRED_DLLS {
+        let found = search_dirs
+            .iter()
+            .any(|dir| find_file_ci(dir, &[dll]).is_some());
+        if !found {
+            missing.push(*dll);
+        }
+    }
+
+    if missing.is_empty() {
+        CorpoCheck {
+            title: "DLLs runtime Centura (MSVCP50 / VC++)",
+            status: CheckStatus::Ok,
+            detail: "Todas las DLLs 32-bit de runtime (msvcp50, msvcp60, ctl3d32, VC++) presentes.".into(),
+            recommendation: "Sin acción requerida.".into(),
+            auto_fixable: false,
+        }
+    } else {
+        CorpoCheck {
+            title: "DLLs runtime Centura (MSVCP50 / VC++)",
+            status: CheckStatus::Missing,
+            detail: format!("Faltan en SysWOW64/System32: {}", missing.join(", ")),
+            recommendation: "Incluye corposalud_pkg/dlls/ (capturado con capture_corposalud_pkg.ps1) y presiona D.".into(),
+            auto_fixable: false,
         }
     }
 }
@@ -2217,6 +2421,13 @@ fn simulated_report() -> CorpoReport {
                 auto_fixable: false,
             },
             CorpoCheck {
+                title: "DLLs runtime Centura (MSVCP50 / VC++)",
+                status: CheckStatus::Missing,
+                detail: "[Simulado] Faltan en SysWOW64/System32: msvcp50.dll".into(),
+                recommendation: "Incluye corposalud_pkg/dlls/ y presiona D.".into(),
+                auto_fixable: false,
+            },
+            CorpoCheck {
                 title: "Conflicto ociw32.dll (OCI32)",
                 status: CheckStatus::Conflict,
                 detail: "[Simulado] Encontrado C:\\Centura\\ociw32.dll (bloquea conexión Oracle).".into(),
@@ -2272,7 +2483,7 @@ mod tests {
     #[test]
     fn dry_run_audit_and_autofixes_succeed() {
         let report = inspect_corposalud(true);
-        assert_eq!(report.checks.len(), 11);
+        assert_eq!(report.checks.len(), 12);
         assert!(report.issue_count() > 0);
         let prompt = report.to_ai_prompt();
         assert!(prompt.contains("CORPOSALUD"));
@@ -2281,6 +2492,19 @@ mod tests {
         let fixes = apply_auto_fixes(true);
         assert!(fixes.len() >= 6);
         assert!(fixes.iter().all(|r| r.ok));
+    }
+
+    #[test]
+    fn parses_oracle_registry_subkeys_cleanly() {
+        let sample = "\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\WOW6432Node\\ORACLE\r\n    inst_loc    REG_SZ    C:\\Program Files\\Oracle\\Inventory\r\n\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\WOW6432Node\\ORACLE\\KEY_OraClient10g_home1\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\WOW6432Node\\ORACLE\\KEY_OraClient10g_home2\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\WOW6432Node\\ORACLE\\ODP.NET\r\n";
+        let keys = parse_oracle_subkeys(sample);
+        assert_eq!(
+            keys,
+            vec![
+                r"HKLM\SOFTWARE\WOW6432Node\ORACLE\KEY_OraClient10g_home1",
+                r"HKLM\SOFTWARE\WOW6432Node\ORACLE\KEY_OraClient10g_home2",
+            ]
+        );
     }
 
     #[test]
@@ -2298,15 +2522,20 @@ mod tests {
                 PathBuf::from("/tmp/fake_pkg/fonts/BOD_CR.TTF"),
                 PathBuf::from("/tmp/fake_pkg/fonts/barcoding.ttf"),
             ],
+            dll_files: vec![
+                PathBuf::from("/tmp/fake_pkg/dlls/msvcp50.dll"),
+                PathBuf::from("/tmp/fake_pkg/dlls/ctl3d32.dll"),
+            ],
             extra_installers: vec![],
         };
         assert!(pkg.summary_line().contains("Oracle 10g ISO"));
         assert!(pkg.summary_line().contains("Centura 1.5"));
         assert!(pkg.summary_line().contains("Centura 2.1"));
         assert!(pkg.summary_line().contains("2 fuentes"));
+        assert!(pkg.summary_line().contains("2 DLLs"));
 
         let res = deploy_zero_touch_package(&pkg, true);
-        assert!(res.len() >= 15);
+        assert!(res.len() >= 16);
         assert!(res.iter().all(|r| r.ok));
     }
 
