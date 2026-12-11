@@ -73,6 +73,7 @@ pub struct CorpoActionResult {
 #[derive(Debug, Clone)]
 pub struct CorpoPackageInfo {
     pub root: PathBuf,
+    pub oracle_zip: Option<PathBuf>,
     pub oracle_iso: Option<PathBuf>,
     pub centura_15_zip: Option<PathBuf>,
     pub centura_21_zip: Option<PathBuf>,
@@ -88,7 +89,9 @@ pub struct CorpoPackageInfo {
 impl CorpoPackageInfo {
     pub fn summary_line(&self) -> String {
         let mut parts = Vec::new();
-        if self.oracle_iso.is_some() {
+        if self.oracle_zip.is_some() {
+            parts.push("Oracle 10g ZIP".to_string());
+        } else if self.oracle_iso.is_some() {
             parts.push("Oracle 10g ISO".to_string());
         }
         if self.centura_15_zip.is_some() {
@@ -231,6 +234,7 @@ pub fn inspect_package_dir(root: &Path) -> Option<CorpoPackageInfo> {
     if !root.is_dir() {
         return None;
     }
+    let oracle_zip = find_file_ci(root, &["oracle_10g.zip", "ORACLE_10G.zip"]);
     let oracle_iso = find_file_ci(root, &["ORACLE10G.iso", "oracle10g.iso"]);
     let centura_15_zip = find_file_ci(root, &["centura_15.zip"]);
     let centura_21_zip = find_file_ci(root, &["centura_21.zip"]);
@@ -248,7 +252,8 @@ pub fn inspect_package_dir(root: &Path) -> Option<CorpoPackageInfo> {
     let dll_files = collect_files_with_ext(&root.join("dlls"), &["dll"]);
     let extra_installers = collect_files_with_ext(&root.join("extras"), &["exe", "msi"]);
 
-    let has_any = oracle_iso.is_some()
+    let has_any = oracle_zip.is_some()
+        || oracle_iso.is_some()
         || centura_15_zip.is_some()
         || centura_21_zip.is_some()
         || tnsnames.is_some()
@@ -262,6 +267,7 @@ pub fn inspect_package_dir(root: &Path) -> Option<CorpoPackageInfo> {
 
     Some(CorpoPackageInfo {
         root: root.to_path_buf(),
+        oracle_zip,
         oracle_iso,
         centura_15_zip,
         centura_21_zip,
@@ -316,8 +322,9 @@ pub fn deploy_zero_touch_package_with_log<F: FnMut(usize, usize, &str)>(
     let mut results = Vec::new();
 
     // Estimate total steps for the progress bar
+    let has_oracle = pkg.oracle_zip.is_some() || pkg.oracle_iso.is_some();
     let mut total = 7 // apply_auto_fixes
-        + usize::from(pkg.oracle_iso.is_some())
+        + usize::from(has_oracle)
         + usize::from(pkg.tnsnames.is_some())
         + 1 // oracle reg nls_lang
         + usize::from(pkg.centura_15_zip.is_some())
@@ -326,7 +333,7 @@ pub fn deploy_zero_touch_package_with_log<F: FnMut(usize, usize, &str)>(
         + usize::from(pkg.centura_21_zip.is_some() && pkg.sql_ini_21.is_some())
         + 1 // neutralize_oci32
         + usize::from(!pkg.reg_files.is_empty())
-        + usize::from(pkg.centura_15_zip.is_some() || pkg.centura_21_zip.is_some())
+        + usize::from(has_oracle || pkg.centura_15_zip.is_some() || pkg.centura_21_zip.is_some())
         + usize::from(!pkg.font_files.is_empty())
         + usize::from(!pkg.dll_files.is_empty())
         + pkg.extra_installers.len();
@@ -351,8 +358,20 @@ pub fn deploy_zero_touch_package_with_log<F: FnMut(usize, usize, &str)>(
         results.push(res);
     };
 
-    // 2. Oracle 10g Client silent install from ISO
-    if let Some(iso) = &pkg.oracle_iso {
+    // 2. Oracle 10g Client (prefer pre-captured oracle_10g.zip over legacy 2004 ISO installer)
+    if let Some(ora_zip) = &pkg.oracle_zip {
+        on_progress(done, total, "[..] Desplegando Oracle 10g Client desde oracle_10g.zip...");
+        let r = if !dry_run && cfg!(target_os = "windows") && detect_oracle_home().is_some() {
+            CorpoActionResult {
+                title: "Desplegar Oracle 10g Client (ZIP)".into(),
+                ok: true,
+                detail: "Oracle 10g completo ya está instalado (bin\\ociw32.dll verificado).".into(),
+            }
+        } else {
+            deploy_oracle_from_zip(ora_zip, dry_run)
+        };
+        push_res(r, &mut results, &mut done, &mut on_progress);
+    } else if let Some(iso) = &pkg.oracle_iso {
         on_progress(done, total, "[..] Instalando Oracle 10g Client (silencioso, puede tardar 1-3 min)...");
         let r = if !dry_run && cfg!(target_os = "windows") && detect_oracle_home().is_some() {
             CorpoActionResult {
@@ -428,7 +447,7 @@ pub fn deploy_zero_touch_package_with_log<F: FnMut(usize, usize, &str)>(
         let r = import_centura_reg_files(&pkg.reg_files, dry_run);
         push_res(r, &mut results, &mut done, &mut on_progress);
     }
-    if !deployed_centura_dirs.is_empty() || pkg.oracle_iso.is_some() {
+    if !deployed_centura_dirs.is_empty() || has_oracle {
         on_progress(done, total, "[..] Actualizando PATH del sistema (Oracle + Centura)...");
         let mut path_dirs = Vec::new();
         let ora_home = if dry_run || !cfg!(target_os = "windows") {
@@ -1060,6 +1079,62 @@ fn run_powershell_script(script: &str) -> std::io::Result<std::process::Output> 
     match hidden_command(&ps_path).args(args).output() {
         Ok(out) => Ok(out),
         Err(_) => hidden_command("powershell.exe").args(args).output(),
+    }
+}
+
+fn deploy_oracle_from_zip(zip_path: &Path, dry_run: bool) -> CorpoActionResult {
+    let title = "Desplegar Oracle 10g Client (ZIP)".to_string();
+    if dry_run || !cfg!(target_os = "windows") {
+        return CorpoActionResult {
+            title,
+            ok: true,
+            detail: format!(
+                "[SIMULADO] Extraería {} -> {DEFAULT_ORACLE_HOME} y registraría ORACLE_HOME en WOW6432Node",
+                zip_path.display()
+            ),
+        };
+    }
+
+    let extract_res = extract_zip_to(
+        zip_path,
+        Path::new(DEFAULT_ORACLE_HOME),
+        &title,
+        false,
+    );
+    if !extract_res.ok {
+        return extract_res;
+    }
+
+    if !is_valid_oracle_home(DEFAULT_ORACLE_HOME) {
+        return CorpoActionResult {
+            title,
+            ok: false,
+            detail: format!(
+                "Se extrajo {} pero falta bin\\ociw32.dll en {DEFAULT_ORACLE_HOME}.",
+                zip_path.display()
+            ),
+        };
+    }
+
+    // Ensure Oracle home registry values exist even if no oracle_*.reg was bundled
+    let reg_key = if is_wow64()
+        || cfg!(target_pointer_width = "64")
+        || Path::new(r"C:\Windows\SysWOW64").exists()
+    {
+        ORACLE_WOW64_REG_PATH
+    } else {
+        ORACLE_NATIVE_REG_PATH
+    };
+    let _ = reg_set_sz(reg_key, "ORACLE_HOME", DEFAULT_ORACLE_HOME, false);
+    let _ = reg_set_sz(reg_key, "ORACLE_HOME_NAME", "OraClient10g_home1", false);
+    let _ = reg_set_sz(reg_key, "NLS_LANG", EXPECTED_NLS_LANG, false);
+
+    CorpoActionResult {
+        title,
+        ok: true,
+        detail: format!(
+            "Oracle 10g Client desplegado y verificado (bin\\ociw32.dll OK) en {DEFAULT_ORACLE_HOME}."
+        ),
     }
 }
 
@@ -2581,7 +2656,8 @@ mod tests {
     fn dry_run_zero_touch_deploy_runs_all_steps_cleanly() {
         let pkg = CorpoPackageInfo {
             root: PathBuf::from("/tmp/fake_pkg"),
-            oracle_iso: Some(PathBuf::from("/tmp/fake_pkg/ORACLE10G.iso")),
+            oracle_zip: Some(PathBuf::from("/tmp/fake_pkg/oracle_10g.zip")),
+            oracle_iso: None,
             centura_15_zip: Some(PathBuf::from("/tmp/fake_pkg/centura_15.zip")),
             centura_21_zip: Some(PathBuf::from("/tmp/fake_pkg/centura_21.zip")),
             tnsnames: Some(PathBuf::from("/tmp/fake_pkg/config/tnsnames.ora")),
@@ -2598,7 +2674,7 @@ mod tests {
             ],
             extra_installers: vec![],
         };
-        assert!(pkg.summary_line().contains("Oracle 10g ISO"));
+        assert!(pkg.summary_line().contains("Oracle 10g ZIP"));
         assert!(pkg.summary_line().contains("Centura 1.5"));
         assert!(pkg.summary_line().contains("Centura 2.1"));
         assert!(pkg.summary_line().contains("2 fuentes"));

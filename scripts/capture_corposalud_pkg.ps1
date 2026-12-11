@@ -142,15 +142,41 @@ foreach ($d in @($OutDir, $regDir, $configDir, $fontsDir, $dllsDir, $extrasDir))
 }
 
 $manifest = [ordered]@{
-    schema_version  = 2
+    schema_version  = 3
     captured_at_utc = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
     source_machine  = $env:COMPUTERNAME
+    oracle_10g      = $null
     centura_15      = $null
     centura_21      = $null
     registry_files  = @()
     config_files    = @()
     runtime_dlls    = @()
     fonts_count     = 0
+}
+
+# 0. Capture Oracle 10g Client (pre-installed home, no Java 1.4.2 OUI installer needed!)
+$oraCandidates = @(
+    "C:\Oracle\product\10.1.0\Client_1",
+    "C:\oracle\product\10.1.0\client_1"
+)
+$oraDir = $oraCandidates | Where-Object { Test-Path (Join-Path $_ "bin\ociw32.dll") } | Select-Object -First 1
+if (-not $oraDir) {
+    $oraDir = $oraCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+}
+if ($oraDir) {
+    Write-Step "Capturando Oracle 10g Client desde $oraDir ..."
+    $zipOra = Join-Path $OutDir "oracle_10g.zip"
+    Compress-CleanDirectory -SourceDir $oraDir -ZipPath $zipOra -ExcludeFileNames @()
+    $mb = [math]::Round((Get-Item $zipOra).Length / 1MB, 2)
+    $manifest.oracle_10g = [ordered]@{
+        file       = "oracle_10g.zip"
+        target_dir = "C:\Oracle\product\10.1.0\Client_1"
+        size_mb    = $mb
+        sha256     = Get-FileSha256 $zipOra
+    }
+    Write-Ok "oracle_10g.zip creado ($mb MB)"
+} else {
+    Write-Warn "No se encontro Oracle 10g Client en C:\Oracle\product\10.1.0\Client_1 (omitido)."
 }
 
 # 1. Capture Centura 1.5
@@ -202,9 +228,11 @@ if ($c21Dir) {
     Write-Warn "No se encontro Centura 2.1 en Program Files (omitido)."
 }
 
-# 3. Export Centura registry hives
-Write-Step "Exportando claves de registro de Centura..."
+# 3. Export Oracle & Centura registry hives
+Write-Step "Exportando claves de registro de Oracle y Centura..."
 $regTargets = @(
+    @{ Key = "HKLM\SOFTWARE\WOW6432Node\ORACLE";  File = "oracle_hklm_wow64.reg" },
+    @{ Key = "HKLM\SOFTWARE\ORACLE";              File = "oracle_hklm.reg" },
     @{ Key = "HKLM\SOFTWARE\WOW6432Node\Centura"; File = "centura_hklm_wow64.reg" },
     @{ Key = "HKLM\SOFTWARE\Centura";             File = "centura_hklm.reg" },
     @{ Key = "HKCU\Software\Centura";             File = "centura_hkcu.reg" }
