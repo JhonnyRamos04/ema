@@ -1,6 +1,6 @@
 use super::{render_scrollable_paragraph, split_responsive, ACCENT, BAD, MUTED, OK, WARN};
-use crate::app::App;
-use crate::modules::corposalud::CheckStatus;
+use crate::app::{App, CorpoDeployStep};
+use crate::modules::corposalud::{CheckStatus, CorpoPackageInfo, CorpoReport, DeployOptions};
 use ratatui::prelude::*;
 use ratatui::widgets::{Block, Borders, Gauge, List, ListItem, ListState, Paragraph, Wrap};
 
@@ -76,69 +76,16 @@ pub fn draw_corposalud(f: &mut Frame, area: Rect, app: &App) {
         return;
     };
 
-    if app.corpo_deploy_select {
+    if app.corpo_deploy_step == CorpoDeployStep::ChooseMode {
+        if let Some(pkg) = rep.package.as_ref() {
+            draw_deploy_mode_picker(f, area, app, rep, pkg);
+            return;
+        }
+    }
+
+    if app.corpo_deploy_step == CorpoDeployStep::Customize {
         if let (Some(opts), Some(pkg)) = (&app.corpo_deploy_opts, rep.package.as_ref()) {
-            let [hdr_area, list_area] = Layout::vertical([
-                Constraint::Length(4),
-                Constraint::Min(8),
-            ])
-            .areas(area);
-
-            let hdr = Paragraph::new(vec![
-                Line::from(Span::styled(
-                    "Selecciona qué componentes instalar (los ya instalados vienen desmarcados por defecto):",
-                    Style::default().fg(ACCENT).bold(),
-                )),
-                Line::from(Span::styled(
-                    "Espacio: marcar/desmarcar  |  F: solo faltantes  |  T: todos  |  Enter: INSTALAR  |  Esc: volver",
-                    Style::default().fg(MUTED),
-                )),
-            ])
-            .wrap(Wrap { trim: false })
-            .block(titled("Despliegue Selectivo CORPOSALUD"));
-            f.render_widget(hdr, hdr_area);
-
-            let rows = opts.rows(Some(rep), pkg);
-            let items: Vec<ListItem> = rows
-                .iter()
-                .map(|row| {
-                    let box_span = if !row.available {
-                        Span::styled("[-] ", Style::default().fg(MUTED))
-                    } else if row.selected {
-                        Span::styled("[x] ", Style::default().fg(OK).bold())
-                    } else {
-                        Span::styled("[ ] ", Style::default().fg(MUTED))
-                    };
-                    let label_style = if !row.available {
-                        Style::default().fg(MUTED)
-                    } else if row.selected {
-                        Style::default().fg(Color::White).bold()
-                    } else {
-                        Style::default().fg(MUTED)
-                    };
-                    let hint_color = match row.status_hint {
-                        "ya instalado" | "ya presentes" | "ya activo" => OK,
-                        "pendiente" => WARN,
-                        _ => MUTED,
-                    };
-                    ListItem::new(Line::from(vec![
-                        box_span,
-                        Span::styled(row.label.clone(), label_style),
-                        Span::raw("  "),
-                        Span::styled(format!("({})", row.status_hint), Style::default().fg(hint_color)),
-                    ]))
-                })
-                .collect();
-
-            let selected_count = rows.iter().filter(|r| r.selected).count();
-            let list = List::new(items)
-                .block(titled(&format!(
-                    "Componentes ({selected_count} seleccionados)"
-                )))
-                .highlight_style(Style::default().add_modifier(Modifier::REVERSED))
-                .highlight_symbol("> ");
-            let mut state = ListState::default().with_selected(Some(app.corpo_deploy_cursor));
-            f.render_stateful_widget(list, list_area, &mut state);
+            draw_deploy_customizer(f, area, app, rep, pkg, opts);
             return;
         }
     }
@@ -279,4 +226,240 @@ pub fn draw_corposalud(f: &mut Frame, area: Rect, app: &App) {
     }
 
     render_scrollable_paragraph(f, right, "Detalle y automatización", lines, app.detail_scroll);
+}
+
+fn build_comparison_lines(
+    rep: &CorpoReport,
+    pkg: &CorpoPackageInfo,
+    preview_opts: &DeployOptions,
+    header_title: &str,
+    header_desc: &str,
+) -> Vec<Line<'static>> {
+    let rows = preview_opts.rows(Some(rep), pkg);
+    let mut installed_rows = Vec::new();
+    let mut missing_rows = Vec::new();
+    let mut other_rows = Vec::new();
+
+    for row in &rows {
+        if !row.available {
+            continue;
+        }
+        match row.status_hint {
+            "ya instalado" | "ya presentes" | "ya activo" => installed_rows.push(row),
+            "pendiente" => missing_rows.push(row),
+            _ => other_rows.push(row),
+        }
+    }
+
+    let mut lines = vec![
+        Line::from(Span::styled(
+            header_title.to_string(),
+            Style::default().fg(ACCENT).bold(),
+        )),
+        Line::from(Span::styled(
+            header_desc.to_string(),
+            Style::default().fg(MUTED),
+        )),
+        Line::raw(""),
+        Line::from(Span::styled(
+            format!("Faltante en esta PC ({}):", missing_rows.len()),
+            Style::default().fg(WARN).bold(),
+        )),
+    ];
+
+    if missing_rows.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "  Ningún componente principal falta.",
+            Style::default().fg(OK),
+        )));
+    } else {
+        for r in &missing_rows {
+            let action = if r.selected { " -> INSTALAR" } else { " (omitido)" };
+            let act_color = if r.selected { ACCENT } else { MUTED };
+            lines.push(Line::from(vec![
+                Span::styled("  [FALTA] ", Style::default().fg(WARN).bold()),
+                Span::raw(r.label.clone()),
+                Span::styled(action, Style::default().fg(act_color).bold()),
+            ]));
+        }
+    }
+
+    lines.push(Line::raw(""));
+    lines.push(Line::from(Span::styled(
+        format!("Ya instalado en esta PC ({}):", installed_rows.len()),
+        Style::default().fg(OK).bold(),
+    )));
+
+    if installed_rows.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "  Nada instalado todavía (PC limpia).",
+            Style::default().fg(MUTED),
+        )));
+    } else {
+        for r in &installed_rows {
+            let action = if r.selected { " -> REINSTALAR" } else { " (se conserva)" };
+            let act_color = if r.selected { WARN } else { MUTED };
+            lines.push(Line::from(vec![
+                Span::styled("  [ OK ]  ", Style::default().fg(OK).bold()),
+                Span::raw(r.label.clone()),
+                Span::styled(action, Style::default().fg(act_color)),
+            ]));
+        }
+    }
+
+    if !other_rows.is_empty() {
+        lines.push(Line::raw(""));
+        lines.push(Line::from(Span::styled(
+            "Ajustes y opcionales:",
+            Style::default().fg(ACCENT).bold(),
+        )));
+        for r in &other_rows {
+            let tag = if r.selected { "  [x] " } else { "  [ ] " };
+            let col = if r.selected { OK } else { MUTED };
+            lines.push(Line::from(vec![
+                Span::styled(tag, Style::default().fg(col).bold()),
+                Span::styled(r.label.clone(), Style::default().fg(col)),
+            ]));
+        }
+    }
+
+    let will_run = rows.iter().filter(|r| r.selected).count();
+    lines.push(Line::raw(""));
+    lines.push(Line::from(vec![
+        Span::styled("Total a ejecutar: ", Style::default().fg(MUTED)),
+        Span::styled(
+            format!("{will_run} componente(s)"),
+            Style::default().fg(ACCENT).bold(),
+        ),
+    ]));
+    lines
+}
+
+fn draw_deploy_mode_picker(
+    f: &mut Frame,
+    area: Rect,
+    app: &App,
+    rep: &CorpoReport,
+    pkg: &CorpoPackageInfo,
+) {
+    let [left, right] = split_responsive(area, 44, 56);
+
+    let modes = [
+        ("1. Común (solo faltantes)", "Instala solo lo que falta y evita reinstalar lo que ya está OK."),
+        ("2. Todo (completo)", "Instala/reinstala todos los paquetes disponibles en corposalud_pkg."),
+        ("3. Personalizado", "Elige manualmente con Espacio cada componente a instalar."),
+    ];
+
+    let items: Vec<ListItem> = modes
+        .iter()
+        .map(|(title, desc)| {
+            ListItem::new(vec![
+                Line::from(Span::styled(*title, Style::default().bold())),
+                Line::from(Span::styled(format!("   {desc}"), Style::default().fg(MUTED))),
+                Line::raw(""),
+            ])
+        })
+        .collect();
+
+    let list = List::new(items)
+        .block(titled("Modo de despliegue CORPOSALUD"))
+        .highlight_style(Style::default().add_modifier(Modifier::REVERSED))
+        .highlight_symbol("> ");
+    let mut state = ListState::default().with_selected(Some(app.corpo_deploy_mode_cursor));
+    f.render_stateful_widget(list, left, &mut state);
+
+    let (preview_opts, hdr_title, hdr_desc) = match app.corpo_deploy_mode_cursor {
+        0 => (
+            DeployOptions::smart_defaults(Some(rep), pkg),
+            "Vista previa: Común (recomendado)",
+            "Solo instala lo faltante; omite lo ya instalado y .NET 3.5 lento.",
+        ),
+        1 => (
+            DeployOptions::all_for_package(pkg),
+            "Vista previa: Todo (completo)",
+            "Reinstala todos los paquetes del bundle (.NET 3.5 sigue opcional en Personalizado).",
+        ),
+        _ => (
+            DeployOptions::smart_defaults(Some(rep), pkg),
+            "Vista previa: Personalizado",
+            "Presiona Enter para marcar/desmarcar cada componente uno por uno.",
+        ),
+    };
+
+    let lines = build_comparison_lines(rep, pkg, &preview_opts, hdr_title, hdr_desc);
+    render_scrollable_paragraph(
+        f,
+        right,
+        "Comparativa: Instalado vs. Falta",
+        lines,
+        app.detail_scroll,
+    );
+}
+
+fn draw_deploy_customizer(
+    f: &mut Frame,
+    area: Rect,
+    app: &App,
+    rep: &CorpoReport,
+    pkg: &CorpoPackageInfo,
+    opts: &DeployOptions,
+) {
+    let [left, right] = split_responsive(area, 54, 46);
+
+    let rows = opts.rows(Some(rep), pkg);
+    let items: Vec<ListItem> = rows
+        .iter()
+        .map(|row| {
+            let box_span = if !row.available {
+                Span::styled("[-] ", Style::default().fg(MUTED))
+            } else if row.selected {
+                Span::styled("[x] ", Style::default().fg(OK).bold())
+            } else {
+                Span::styled("[ ] ", Style::default().fg(MUTED))
+            };
+            let label_style = if !row.available {
+                Style::default().fg(MUTED)
+            } else if row.selected {
+                Style::default().fg(Color::White).bold()
+            } else {
+                Style::default().fg(MUTED)
+            };
+            let hint_color = match row.status_hint {
+                "ya instalado" | "ya presentes" | "ya activo" => OK,
+                "pendiente" => WARN,
+                _ => MUTED,
+            };
+            ListItem::new(Line::from(vec![
+                box_span,
+                Span::styled(row.label.clone(), label_style),
+                Span::raw(" "),
+                Span::styled(format!("({})", row.status_hint), Style::default().fg(hint_color)),
+            ]))
+        })
+        .collect();
+
+    let selected_count = rows.iter().filter(|r| r.selected).count();
+    let list = List::new(items)
+        .block(titled(&format!(
+            "Personalizado ({selected_count} seleccionados)"
+        )))
+        .highlight_style(Style::default().add_modifier(Modifier::REVERSED))
+        .highlight_symbol("> ");
+    let mut state = ListState::default().with_selected(Some(app.corpo_deploy_cursor));
+    f.render_stateful_widget(list, left, &mut state);
+
+    let lines = build_comparison_lines(
+        rep,
+        pkg,
+        opts,
+        "Estado actual vs. tu selección",
+        "Espacio: marcar/desmarcar | F: faltantes | T: todos | Enter: INSTALAR",
+    );
+    render_scrollable_paragraph(
+        f,
+        right,
+        "Comparativa: Instalado vs. Falta",
+        lines,
+        app.detail_scroll,
+    );
 }

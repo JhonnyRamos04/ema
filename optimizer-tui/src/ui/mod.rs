@@ -246,14 +246,16 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
             Screen::Corposalud => {
                 if app.corpo_loading {
                     vec![("", "Ejecutando tareas CORPOSALUD... espera a que termine")]
-                } else if app.corpo_deploy_select {
+                } else if app.corpo_deploy_step == crate::app::CorpoDeployStep::ChooseMode {
+                    vec![(nav, "modo"), ("Enter", "SEGUIR"), ("Esc", "volver")]
+                } else if app.corpo_deploy_step == crate::app::CorpoDeployStep::Customize {
                     vec![
                         (nav, "mover"),
                         (space, "marcar"),
                         ("F", "faltantes"),
                         ("T", "todos"),
                         ("Enter", "INSTALAR"),
-                        ("Esc", "cancelar"),
+                        ("Esc", "modos"),
                     ]
                 } else if app.corpo_confirm_uninstall {
                     vec![("Enter/S", "CONFIRMAR DESINSTALACIÓN"), ("Esc/N", "cancelar")]

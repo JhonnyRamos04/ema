@@ -92,6 +92,13 @@ pub enum VtScanMsg {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CorpoDeployStep {
+    None,
+    ChooseMode,
+    Customize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Screen {
     MainMenu,
     Home,
@@ -354,7 +361,8 @@ pub struct App {
     pub corpo_progress_total: usize,
     pub corpo_activity_log: Vec<String>,
     pub corpo_confirm_uninstall: bool,
-    pub corpo_deploy_select: bool,
+    pub corpo_deploy_step: CorpoDeployStep,
+    pub corpo_deploy_mode_cursor: usize,
     pub corpo_deploy_opts: Option<DeployOptions>,
     pub corpo_deploy_cursor: usize,
     pub corpo_report: Option<CorpoReport>,
@@ -449,7 +457,8 @@ impl App {
             corpo_progress_total: 0,
             corpo_activity_log: Vec::new(),
             corpo_confirm_uninstall: false,
-            corpo_deploy_select: false,
+            corpo_deploy_step: CorpoDeployStep::None,
+            corpo_deploy_mode_cursor: 0,
             corpo_deploy_opts: None,
             corpo_deploy_cursor: 0,
             corpo_report: None,
@@ -2119,8 +2128,9 @@ impl App {
         };
         let opts = DeployOptions::smart_defaults(self.corpo_report.as_ref(), &pkg);
         self.corpo_deploy_opts = Some(opts);
+        self.corpo_deploy_mode_cursor = 0;
         self.corpo_deploy_cursor = 0;
-        self.corpo_deploy_select = true;
+        self.corpo_deploy_step = CorpoDeployStep::ChooseMode;
         self.corpo_confirm_uninstall = false;
         self.detail_scroll = 0;
     }
@@ -2147,7 +2157,7 @@ impl App {
         };
         self.corpo_loading = true;
         self.corpo_confirm_uninstall = false;
-        self.corpo_deploy_select = false;
+        self.corpo_deploy_step = CorpoDeployStep::None;
         self.corpo_progress_title = "Despliegue CORPOSALUD en curso (no cierres EMA)".into();
         self.corpo_progress_done = 0;
         self.corpo_progress_total = 1;
@@ -2333,7 +2343,72 @@ impl App {
         if self.corpo_loading {
             return;
         }
-        if self.corpo_deploy_select {
+        if self.corpo_deploy_step == CorpoDeployStep::ChooseMode {
+            const MODE_COUNT: usize = 3;
+            match code {
+                KeyCode::Up | KeyCode::Char('k') => {
+                    self.corpo_deploy_mode_cursor =
+                        (self.corpo_deploy_mode_cursor + MODE_COUNT - 1) % MODE_COUNT;
+                    self.detail_scroll = 0;
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    self.corpo_deploy_mode_cursor =
+                        (self.corpo_deploy_mode_cursor + 1) % MODE_COUNT;
+                    self.detail_scroll = 0;
+                }
+                KeyCode::Char('1') => {
+                    self.corpo_deploy_mode_cursor = 0;
+                    self.detail_scroll = 0;
+                }
+                KeyCode::Char('2') => {
+                    self.corpo_deploy_mode_cursor = 1;
+                    self.detail_scroll = 0;
+                }
+                KeyCode::Char('3') => {
+                    self.corpo_deploy_mode_cursor = 2;
+                    self.detail_scroll = 0;
+                }
+                KeyCode::Enter => {
+                    let pkg = self
+                        .corpo_report
+                        .as_ref()
+                        .and_then(|r| r.package.clone())
+                        .or_else(corposalud::detect_package);
+                    if let Some(pkg) = pkg {
+                        match self.corpo_deploy_mode_cursor {
+                            0 => {
+                                let opts = DeployOptions::smart_defaults(
+                                    self.corpo_report.as_ref(),
+                                    &pkg,
+                                );
+                                self.corpo_deploy_step = CorpoDeployStep::None;
+                                self.start_corposalud_deploy(opts);
+                            }
+                            1 => {
+                                let opts = DeployOptions::all_for_package(&pkg);
+                                self.corpo_deploy_step = CorpoDeployStep::None;
+                                self.start_corposalud_deploy(opts);
+                            }
+                            _ => {
+                                self.corpo_deploy_opts = Some(DeployOptions::smart_defaults(
+                                    self.corpo_report.as_ref(),
+                                    &pkg,
+                                ));
+                                self.corpo_deploy_cursor = 0;
+                                self.corpo_deploy_step = CorpoDeployStep::Customize;
+                                self.detail_scroll = 0;
+                            }
+                        }
+                    }
+                }
+                KeyCode::Esc | KeyCode::Char('q') => {
+                    self.corpo_deploy_step = CorpoDeployStep::None;
+                }
+                _ => {}
+            }
+            return;
+        }
+        if self.corpo_deploy_step == CorpoDeployStep::Customize {
             const OPT_COUNT: usize = 9;
             match code {
                 KeyCode::Up | KeyCode::Char('k') => {
@@ -2377,7 +2452,7 @@ impl App {
                 KeyCode::Enter => {
                     if let Some(opts) = self.corpo_deploy_opts.clone() {
                         if opts.any_selected() {
-                            self.corpo_deploy_select = false;
+                            self.corpo_deploy_step = CorpoDeployStep::None;
                             self.start_corposalud_deploy(opts);
                         } else {
                             self.notice = Some("Marca al menos un componente con Espacio.".into());
@@ -2385,7 +2460,7 @@ impl App {
                     }
                 }
                 KeyCode::Esc | KeyCode::Char('q') => {
-                    self.corpo_deploy_select = false;
+                    self.corpo_deploy_step = CorpoDeployStep::ChooseMode;
                 }
                 _ => {}
             }
