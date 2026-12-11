@@ -40,7 +40,7 @@ ema-win10-11.exe --help               # Muestra ayuda
 6. **Conectar Impresora de Red:** parches `0x0000011b` / RPC / Point & Print, guardado persistente de credenciales (`cmdkey`), descubrimiento en red (`F3`), selector de drivers universales (`F2`, `.inf` opcional), puerto local UNC, TCP/IP directo y página de prueba (`P`).
 7. **Asistente IA (EMA):** soporte técnico con Gemini, detección automática de proxy o conexión directa (WinINET `HKCU`/`HKLM`, WinHTTP y env) y base offline.
 8. **Historial de cambios:** auditoría local en `optimizer_history.jsonl`.
-9. **Módulo CORPOSALUD:** checklist automático, auto-configuración Windows (`A`), despliegue **Zero-Touch (`D`)** con progreso en vivo desde `corposalud_pkg/` (Oracle 10g silencioso, Centura 1.5/2.1, `SQL.INI`, `tnsnames.ora`, fuentes, registro, `PATH`, `ociw32.dll`, `.NET 3.5` y `SMB 1.0`) y **desinstalación completa (`U`)** con confirmación previa.
+9. **Módulo CORPOSALUD:** checklist automático (incluyendo DLLs runtime 32-bit), auto-configuración Windows (`A`), despliegue **Zero-Touch (`D`)** en modos **Común (solo faltantes) / Todo / Personalizado** con comparativa en vivo desde `corposalud_pkg/` (`oracle_10g.zip`, Centura 1.5/2.1, DLLs VC++ legacy, `SQL.INI`, `tnsnames.ora`, fuentes, registro, `PATH`, `ociw32.dll`, `SMB 1.0` y `.NET 3.5` opcional) y **desinstalación completa (`U`)** con confirmación previa.
 10. **Reparación Rápida (`0`):** limpieza/reinicio de Cola de Impresión, reset de red/DNS/Winsock, `sfc /scannow` y `DISM /RestoreHealth` en 1 clic con progreso en vivo.
 
 ---
