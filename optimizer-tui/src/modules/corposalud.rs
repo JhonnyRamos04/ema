@@ -24,7 +24,16 @@ const CENTURA_21_DIR_X86: &str = r"C:\Program Files\Centura";
 const ENV_REG_PATH: &str = r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment";
 const ORACLE_WOW64_REG_PATH: &str = r"HKLM\SOFTWARE\WOW6432Node\ORACLE\KEY_OraClient10g_home1";
 const ORACLE_NATIVE_REG_PATH: &str = r"HKLM\SOFTWARE\ORACLE\KEY_OraClient10g_home1";
+const ORACLE_WOW64_ROOT_REG: &str = r"HKLM\SOFTWARE\WOW6432Node\ORACLE";
+const ORACLE_NATIVE_ROOT_REG: &str = r"HKLM\SOFTWARE\ORACLE";
+const ORACLE_ROOT_DIR: &str = r"C:\Oracle";
+const ORACLE_INVENTORY_X64: &str = r"C:\Program Files\Oracle";
+const ORACLE_INVENTORY_X86: &str = r"C:\Program Files (x86)\Oracle";
+const CENTURA_HKCU_REG: &str = r"HKCU\Software\Centura";
+const CENTURA_HKLM_REG: &str = r"HKLM\SOFTWARE\Centura";
+const CENTURA_WOW64_REG: &str = r"HKLM\SOFTWARE\WOW6432Node\Centura";
 const REGIONAL_REG_PATH: &str = r"HKCU\Control Panel\International";
+const DEFAULT_CORPO_FONTS: &[&str] = &["barcoding.ttf", "BOD_CR.TTF"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CheckStatus {
@@ -432,6 +441,579 @@ pub fn deploy_zero_touch_package_with_log<F: FnMut(usize, usize, &str)>(
     }
 
     results
+}
+
+/// Removes the entire CORPOSALUD stack (Oracle 10g Client, Centura 1.5/2.1,
+/// registry keys, NLS_LANG, Machine PATH entries, CORPOSALUD fonts, and SMB 1.0)
+/// while preserving .NET 3.5, regional settings, and third-party apps.
+#[cfg(test)]
+pub fn uninstall_corposalud(
+    pkg: Option<&CorpoPackageInfo>,
+    dry_run: bool,
+) -> Vec<CorpoActionResult> {
+    uninstall_corposalud_with_log(pkg, dry_run, |_, _, _| {})
+}
+
+/// Removes the entire CORPOSALUD stack while streaming live step progress.
+pub fn uninstall_corposalud_with_log<F: FnMut(usize, usize, &str)>(
+    pkg: Option<&CorpoPackageInfo>,
+    dry_run: bool,
+    mut on_progress: F,
+) -> Vec<CorpoActionResult> {
+    let mut results = Vec::new();
+    let total = 9usize;
+    let mut done = 0usize;
+
+    let oracle_home = if dry_run || !cfg!(target_os = "windows") {
+        Some(DEFAULT_ORACLE_HOME.to_string())
+    } else {
+        detect_oracle_home()
+    };
+
+    let push_res = |res: CorpoActionResult,
+                    results: &mut Vec<CorpoActionResult>,
+                    done: &mut usize,
+                    on_progress: &mut F| {
+        *done += 1;
+        let tag = if res.ok { "[OK]" } else { "[ERROR]" };
+        on_progress(*done, total, &format!("{tag} {} — {}", res.title, res.detail));
+        results.push(res);
+    };
+
+    // 1. Stop running Oracle/Centura processes and Oracle Windows services
+    on_progress(done, total, "[..] Deteniendo procesos y servicios de Oracle y Centura...");
+    let r = stop_corposalud_processes_and_services(oracle_home.as_deref(), dry_run);
+    push_res(r, &mut results, &mut done, &mut on_progress);
+
+    // 2. Remove Oracle 10g Client files, inventory, and Start Menu shortcuts
+    on_progress(done, total, "[..] Eliminando archivos e inventario de Oracle 10g Client...");
+    let r = remove_oracle_files(oracle_home.as_deref(), dry_run);
+    push_res(r, &mut results, &mut done, &mut on_progress);
+
+    // 3. Remove Oracle registry keys (native + WOW6432Node)
+    on_progress(done, total, "[..] Eliminando claves de registro de Oracle...");
+    let r = delete_reg_keys(
+        "Limpiar registro de Oracle",
+        &[ORACLE_WOW64_ROOT_REG, ORACLE_NATIVE_ROOT_REG],
+        dry_run,
+    );
+    push_res(r, &mut results, &mut done, &mut on_progress);
+
+    // 4. Remove Centura 1.5 directory
+    on_progress(done, total, "[..] Eliminando Centura 1.5 (C:\\Centura)...");
+    let r = remove_directories(
+        "Eliminar Centura 1.5 (C:\\Centura)",
+        &[CENTURA_15_DIR],
+        dry_run,
+    );
+    push_res(r, &mut results, &mut done, &mut on_progress);
+
+    // 5. Remove Centura 2.1 directory
+    on_progress(done, total, "[..] Eliminando Centura 2.1 (Program Files\\Centura)...");
+    let r = remove_directories(
+        "Eliminar Centura 2.1 (Program Files\\Centura)",
+        &[CENTURA_21_DIR_X64, CENTURA_21_DIR_X86],
+        dry_run,
+    );
+    push_res(r, &mut results, &mut done, &mut on_progress);
+
+    // 6. Remove Centura registry keys (HKCU + HKLM + WOW6432Node)
+    on_progress(done, total, "[..] Eliminando claves de registro de Centura...");
+    let r = delete_reg_keys(
+        "Limpiar registro de Centura",
+        &[CENTURA_HKCU_REG, CENTURA_HKLM_REG, CENTURA_WOW64_REG],
+        dry_run,
+    );
+    push_res(r, &mut results, &mut done, &mut on_progress);
+
+    // 7. Remove NLS_LANG system env var & clean Oracle/Centura from Machine PATH
+    on_progress(done, total, "[..] Limpiando NLS_LANG y entradas de PATH del sistema...");
+    let r = clean_env_and_path(oracle_home.as_deref(), dry_run);
+    push_res(r, &mut results, &mut done, &mut on_progress);
+
+    // 8. Uninstall CORPOSALUD fonts
+    on_progress(done, total, "[..] Eliminando fuentes CORPOSALUD...");
+    let r = uninstall_fonts(pkg, dry_run);
+    push_res(r, &mut results, &mut done, &mut on_progress);
+
+    // 9. Disable SMB 1.0/CIFS (restore Windows security default)
+    on_progress(done, total, "[..] Desactivando SMB 1.0/CIFS...");
+    let r = run_dism_feature(
+        "Desactivar SMB 1.0/CIFS",
+        &[
+            "/online",
+            "/disable-feature",
+            "/featurename:SMB1Protocol-Client",
+            "/featurename:SMB1Protocol-Server",
+            "/norestart",
+        ],
+        dry_run,
+    );
+    push_res(r, &mut results, &mut done, &mut on_progress);
+
+    results
+}
+
+fn stop_corposalud_processes_and_services(
+    oracle_home: Option<&str>,
+    dry_run: bool,
+) -> CorpoActionResult {
+    let title = "Detener procesos y servicios Oracle/Centura".to_string();
+    if dry_run || !cfg!(target_os = "windows") {
+        return CorpoActionResult {
+            title,
+            ok: true,
+            detail: "[SIMULADO] Detendría servicios Oracle* y procesos en carpetas de Oracle/Centura."
+                .into(),
+        };
+    }
+
+    let mut prefixes = vec![
+        CENTURA_15_DIR.to_string(),
+        CENTURA_21_DIR_X64.to_string(),
+        CENTURA_21_DIR_X86.to_string(),
+        ORACLE_ROOT_DIR.to_string(),
+    ];
+    if let Some(home) = oracle_home {
+        if !prefixes.iter().any(|p| p.eq_ignore_ascii_case(home)) {
+            prefixes.push(home.to_string());
+        }
+    }
+    let prefixes_ps = prefixes
+        .iter()
+        .map(|p| ps_quote(p))
+        .collect::<Vec<_>>()
+        .join(",");
+
+    let script = format!(
+        r#"$ErrorActionPreference='SilentlyContinue';
+$svcs = Get-Service -Name 'Oracle*' -ErrorAction SilentlyContinue;
+foreach ($s in $svcs) {{
+  Stop-Service -Name $s.Name -Force -ErrorAction SilentlyContinue;
+  & sc.exe delete $s.Name | Out-Null;
+}}
+$prefixes = @({prefixes_ps});
+Get-Process | ForEach-Object {{
+  $p = $_.Path;
+  if ($p) {{
+    foreach ($pref in $prefixes) {{
+      if ($p.StartsWith($pref, [System.StringComparison]::OrdinalIgnoreCase)) {{
+        Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue;
+        break;
+      }}
+    }}
+  }}
+}}"#
+    );
+
+    match run_powershell_script(&script) {
+        Ok(out) if out.status.success() => CorpoActionResult {
+            title,
+            ok: true,
+            detail: "Procesos y servicios Oracle/Centura detenidos y limpiados.".into(),
+        },
+        Ok(out) => {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            CorpoActionResult {
+                title,
+                ok: false,
+                detail: err
+                    .lines()
+                    .next()
+                    .unwrap_or("Error al detener procesos/servicios")
+                    .to_string(),
+            }
+        }
+        Err(e) => CorpoActionResult {
+            title,
+            ok: false,
+            detail: format!("No se pudo ejecutar PowerShell: {e}"),
+        },
+    }
+}
+
+fn remove_oracle_files(oracle_home: Option<&str>, dry_run: bool) -> CorpoActionResult {
+    let title = "Eliminar Oracle 10g Client (archivos e inventario)".to_string();
+    let mut dirs = vec![
+        ORACLE_ROOT_DIR.to_string(),
+        ORACLE_INVENTORY_X64.to_string(),
+        ORACLE_INVENTORY_X86.to_string(),
+    ];
+    if let Some(home) = oracle_home {
+        if !dirs.iter().any(|d| d.eq_ignore_ascii_case(home)) {
+            dirs.insert(0, home.to_string());
+        }
+    }
+
+    if dry_run || !cfg!(target_os = "windows") {
+        return CorpoActionResult {
+            title,
+            ok: true,
+            detail: format!(
+                "[SIMULADO] Eliminaría {} y accesos directos de Oracle en Menú Inicio.",
+                dirs.join(", ")
+            ),
+        };
+    }
+
+    let dirs_ps = dirs.iter().map(|d| ps_quote(d)).collect::<Vec<_>>().join(",");
+    let script = format!(
+        r#"$ErrorActionPreference='Stop';
+$removed = @();
+foreach ($d in @({dirs_ps})) {{
+  if (Test-Path -LiteralPath $d) {{
+    Remove-Item -LiteralPath $d -Recurse -Force;
+    $removed += $d;
+  }}
+}}
+$startMenu = 'C:\ProgramData\Microsoft\Windows\Start Menu\Programs';
+if (Test-Path -LiteralPath $startMenu) {{
+  Get-ChildItem -LiteralPath $startMenu -Filter 'Oracle*' -ErrorAction SilentlyContinue | ForEach-Object {{
+    Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue;
+    $removed += $_.Name;
+  }}
+}}
+Write-Output ($removed -join ', ')"#
+    );
+
+    match run_powershell_script(&script) {
+        Ok(out) if out.status.success() => {
+            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let detail = if stdout.is_empty() {
+                "No se encontraron carpetas de Oracle (ya eliminado).".into()
+            } else {
+                format!("Eliminado: {stdout}")
+            };
+            CorpoActionResult {
+                title,
+                ok: true,
+                detail,
+            }
+        }
+        Ok(out) => {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            CorpoActionResult {
+                title,
+                ok: false,
+                detail: err
+                    .lines()
+                    .next()
+                    .unwrap_or("Error eliminando carpetas de Oracle (cierra apps y reintenta)")
+                    .to_string(),
+            }
+        }
+        Err(e) => CorpoActionResult {
+            title,
+            ok: false,
+            detail: format!("No se pudo ejecutar PowerShell: {e}"),
+        },
+    }
+}
+
+fn remove_directories(title: &str, dirs: &[&str], dry_run: bool) -> CorpoActionResult {
+    if dry_run || !cfg!(target_os = "windows") {
+        return CorpoActionResult {
+            title: title.into(),
+            ok: true,
+            detail: format!("[SIMULADO] Eliminaría {}", dirs.join(", ")),
+        };
+    }
+
+    let existing: Vec<&str> = dirs
+        .iter()
+        .copied()
+        .filter(|d| Path::new(d).exists())
+        .collect();
+    if existing.is_empty() {
+        return CorpoActionResult {
+            title: title.into(),
+            ok: true,
+            detail: "No encontrado (ya eliminado).".into(),
+        };
+    }
+
+    let dirs_ps = existing
+        .iter()
+        .map(|d| ps_quote(d))
+        .collect::<Vec<_>>()
+        .join(",");
+    let script = format!(
+        r#"$ErrorActionPreference='Stop';
+foreach ($d in @({dirs_ps})) {{
+  if (Test-Path -LiteralPath $d) {{
+    Remove-Item -LiteralPath $d -Recurse -Force;
+  }}
+}}"#
+    );
+
+    match run_powershell_script(&script) {
+        Ok(out) if out.status.success() => CorpoActionResult {
+            title: title.into(),
+            ok: true,
+            detail: format!("Eliminado: {}", existing.join(", ")),
+        },
+        Ok(out) => {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            CorpoActionResult {
+                title: title.into(),
+                ok: false,
+                detail: err
+                    .lines()
+                    .next()
+                    .unwrap_or("Error eliminando carpeta")
+                    .to_string(),
+            }
+        }
+        Err(e) => CorpoActionResult {
+            title: title.into(),
+            ok: false,
+            detail: format!("No se pudo ejecutar PowerShell: {e}"),
+        },
+    }
+}
+
+fn delete_reg_keys(title: &str, keys: &[&str], dry_run: bool) -> CorpoActionResult {
+    if dry_run || !cfg!(target_os = "windows") {
+        return CorpoActionResult {
+            title: title.into(),
+            ok: true,
+            detail: format!("[SIMULADO] Eliminaría claves: {}", keys.join(", ")),
+        };
+    }
+
+    let mut deleted = Vec::new();
+    let mut errors = Vec::new();
+
+    for key in keys {
+        if !reg_key_exists(key) {
+            continue;
+        }
+        let mut cmd = hidden_command(system_tool("reg.exe"));
+        cmd.args(["delete", key, "/f"]);
+        if needs_reg64_flag(key, is_wow64()) {
+            cmd.arg("/reg:64");
+        }
+        match cmd.output() {
+            Ok(out) if out.status.success() => deleted.push(*key),
+            Ok(out) => {
+                let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                errors.push(format!("{key}: {err}"));
+            }
+            Err(e) => errors.push(format!("{key}: {e}")),
+        }
+    }
+
+    if !errors.is_empty() {
+        CorpoActionResult {
+            title: title.into(),
+            ok: false,
+            detail: errors.join(" | "),
+        }
+    } else if deleted.is_empty() {
+        CorpoActionResult {
+            title: title.into(),
+            ok: true,
+            detail: "Sin claves presentes (ya limpio).".into(),
+        }
+    } else {
+        CorpoActionResult {
+            title: title.into(),
+            ok: true,
+            detail: format!("Claves eliminadas: {}", deleted.join(", ")),
+        }
+    }
+}
+
+/// Filters out Oracle and Centura entries from a Windows semicolon-separated PATH string.
+pub fn filter_corposalud_path_entries(path_var: &str, oracle_home: Option<&str>) -> (String, usize) {
+    let mut removed = 0usize;
+    let oracle_lower = oracle_home.map(|h| h.trim_end_matches('\\').to_ascii_lowercase());
+    let kept: Vec<&str> = path_var
+        .split(';')
+        .filter(|entry| !entry.trim().is_empty())
+        .filter(|entry| {
+            let norm = entry.trim().trim_end_matches('\\').to_ascii_lowercase();
+            let is_centura = norm == CENTURA_15_DIR.to_ascii_lowercase()
+                || norm == CENTURA_21_DIR_X64.to_ascii_lowercase()
+                || norm == CENTURA_21_DIR_X86.to_ascii_lowercase();
+            let is_oracle = norm.starts_with(r"c:\oracle")
+                || oracle_lower
+                    .as_ref()
+                    .map(|oh| norm == *oh || norm.starts_with(&format!("{oh}\\")))
+                    .unwrap_or(false);
+            if is_centura || is_oracle {
+                removed += 1;
+                false
+            } else {
+                true
+            }
+        })
+        .collect();
+    (kept.join(";"), removed)
+}
+
+fn clean_env_and_path(oracle_home: Option<&str>, dry_run: bool) -> CorpoActionResult {
+    let title = "Limpiar NLS_LANG y PATH del sistema".to_string();
+    if dry_run || !cfg!(target_os = "windows") {
+        return CorpoActionResult {
+            title,
+            ok: true,
+            detail: "[SIMULADO] Eliminaría NLS_LANG y entradas de Oracle/Centura del PATH del sistema."
+                .into(),
+        };
+    }
+
+    let mut notes = Vec::new();
+    let mut errors = Vec::new();
+
+    // 1. Delete NLS_LANG system env var if present
+    if reg_query_value(ENV_REG_PATH, "NLS_LANG").is_some() {
+        let mut cmd = hidden_command(system_tool("reg.exe"));
+        cmd.args(["delete", ENV_REG_PATH, "/v", "NLS_LANG", "/f"]);
+        if needs_reg64_flag(ENV_REG_PATH, is_wow64()) {
+            cmd.arg("/reg:64");
+        }
+        match cmd.output() {
+            Ok(out) if out.status.success() => notes.push("NLS_LANG eliminado".to_string()),
+            Ok(out) => errors.push(format!(
+                "NLS_LANG: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            )),
+            Err(e) => errors.push(format!("NLS_LANG: {e}")),
+        }
+    } else {
+        notes.push("NLS_LANG ya no existía".to_string());
+    }
+
+    // 2. Clean Oracle/Centura entries from Machine PATH
+    let read_script = "[Environment]::GetEnvironmentVariable('Path','Machine')";
+    match run_powershell_script(read_script) {
+        Ok(out) if out.status.success() => {
+            let current_path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let (cleaned, removed) = filter_corposalud_path_entries(&current_path, oracle_home);
+            if removed > 0 {
+                let cleaned_q = ps_quote(&cleaned);
+                let write_script = format!(
+                    "$ErrorActionPreference='Stop'; [Environment]::SetEnvironmentVariable('Path', {cleaned_q}, 'Machine')"
+                );
+                match run_powershell_script(&write_script) {
+                    Ok(wout) if wout.status.success() => {
+                        notes.push(format!("{removed} entrada(s) removidas de PATH"));
+                    }
+                    Ok(wout) => errors.push(format!(
+                        "PATH: {}",
+                        String::from_utf8_lossy(&wout.stderr).trim()
+                    )),
+                    Err(e) => errors.push(format!("PATH: {e}")),
+                }
+            } else {
+                notes.push("PATH sin entradas de Oracle/Centura".to_string());
+            }
+        }
+        Ok(out) => errors.push(format!(
+            "Leer PATH: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )),
+        Err(e) => errors.push(format!("Leer PATH: {e}")),
+    }
+
+    if errors.is_empty() {
+        CorpoActionResult {
+            title,
+            ok: true,
+            detail: notes.join(" | "),
+        }
+    } else {
+        CorpoActionResult {
+            title,
+            ok: false,
+            detail: errors.join(" | "),
+        }
+    }
+}
+
+fn collect_corposalud_font_names(pkg: Option<&CorpoPackageInfo>) -> Vec<String> {
+    let mut names: Vec<String> = DEFAULT_CORPO_FONTS.iter().map(|s| (*s).to_string()).collect();
+    if let Some(p) = pkg {
+        for f in &p.font_files {
+            if let Some(fname) = f.file_name().and_then(|n| n.to_str()) {
+                if !names.iter().any(|existing| existing.eq_ignore_ascii_case(fname)) {
+                    names.push(fname.to_string());
+                }
+            }
+        }
+    }
+    names
+}
+
+fn uninstall_fonts(pkg: Option<&CorpoPackageInfo>, dry_run: bool) -> CorpoActionResult {
+    let title = "Eliminar fuentes CORPOSALUD".to_string();
+    let font_names = collect_corposalud_font_names(pkg);
+
+    if dry_run || !cfg!(target_os = "windows") {
+        return CorpoActionResult {
+            title,
+            ok: true,
+            detail: format!(
+                "[SIMULADO] Eliminaría {} fuente(s): {}",
+                font_names.len(),
+                font_names.join(", ")
+            ),
+        };
+    }
+
+    let win_fonts = PathBuf::from(r"C:\Windows\Fonts");
+    let fonts_reg = r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts";
+    let mut removed = 0usize;
+    let mut locked = Vec::new();
+
+    for fname in &font_names {
+        let stem = Path::new(fname)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(fname);
+        let reg_name = format!("{stem} (TrueType)");
+
+        if reg_query_value(fonts_reg, &reg_name).is_some() {
+            let mut cmd = hidden_command(system_tool("reg.exe"));
+            cmd.args(["delete", fonts_reg, "/v", &reg_name, "/f"]);
+            if is_wow64() {
+                cmd.arg("/reg:64");
+            }
+            let _ = cmd.output();
+        }
+
+        let dest = win_fonts.join(fname);
+        if dest.exists() {
+            match fs::remove_file(&dest) {
+                Ok(()) => removed += 1,
+                Err(_) => locked.push(fname.clone()),
+            }
+        }
+    }
+
+    if !locked.is_empty() {
+        CorpoActionResult {
+            title,
+            ok: true,
+            detail: format!(
+                "{removed} fuente(s) eliminadas; desregistradas pero en uso hasta reiniciar: {}",
+                locked.join(", ")
+            ),
+        }
+    } else if removed == 0 {
+        CorpoActionResult {
+            title,
+            ok: true,
+            detail: "Sin fuentes CORPOSALUD presentes (ya limpio).".into(),
+        }
+    } else {
+        CorpoActionResult {
+            title,
+            ok: true,
+            detail: format!("{removed} fuente(s) eliminadas y desregistradas."),
+        }
+    }
 }
 
 fn target_centura_21_dir() -> &'static str {
@@ -1726,5 +2308,25 @@ mod tests {
         let res = deploy_zero_touch_package(&pkg, true);
         assert!(res.len() >= 15);
         assert!(res.iter().all(|r| r.ok));
+    }
+
+    #[test]
+    fn dry_run_uninstall_runs_all_steps_cleanly() {
+        let res = uninstall_corposalud(None, true);
+        assert_eq!(res.len(), 9);
+        assert!(res.iter().all(|r| r.ok));
+        assert!(res.iter().any(|r| r.title.contains("Oracle")));
+        assert!(res.iter().any(|r| r.title.contains("Centura 1.5")));
+        assert!(res.iter().any(|r| r.title.contains("Centura 2.1")));
+        assert!(res.iter().any(|r| r.title.contains("SMB 1.0")));
+    }
+
+    #[test]
+    fn filters_oracle_and_centura_entries_from_machine_path() {
+        let path = r"C:\Windows\System32;C:\Oracle\product\10.1.0\Client_1\bin;C:\Centura;C:\Program Files (x86)\Centura;C:\Tools";
+        let (cleaned, removed) =
+            filter_corposalud_path_entries(path, Some(r"C:\Oracle\product\10.1.0\Client_1"));
+        assert_eq!(removed, 3);
+        assert_eq!(cleaned, r"C:\Windows\System32;C:\Tools");
     }
 }

@@ -349,9 +349,11 @@ pub struct App {
     pub share_picker_open: bool,
     pub share_picker_cursor: usize,
     pub corpo_loading: bool,
+    pub corpo_progress_title: String,
     pub corpo_progress_done: usize,
     pub corpo_progress_total: usize,
     pub corpo_activity_log: Vec<String>,
+    pub corpo_confirm_uninstall: bool,
     pub corpo_report: Option<CorpoReport>,
     pub corpo_cursor: usize,
     pub corpo_last_actions: Vec<CorpoActionResult>,
@@ -439,9 +441,11 @@ impl App {
             share_picker_open: false,
             share_picker_cursor: 0,
             corpo_loading: false,
+            corpo_progress_title: String::new(),
             corpo_progress_done: 0,
             corpo_progress_total: 0,
             corpo_activity_log: Vec::new(),
+            corpo_confirm_uninstall: false,
             corpo_report: None,
             corpo_cursor: 0,
             corpo_last_actions: Vec::new(),
@@ -2056,6 +2060,8 @@ impl App {
             return;
         }
         self.corpo_loading = true;
+        self.corpo_confirm_uninstall = false;
+        self.corpo_progress_title = "Auto-configuración CORPOSALUD en curso (no cierres EMA)".into();
         self.corpo_progress_done = 0;
         self.corpo_progress_total = 7;
         self.corpo_activity_log.clear();
@@ -2106,6 +2112,8 @@ impl App {
             return;
         };
         self.corpo_loading = true;
+        self.corpo_confirm_uninstall = false;
+        self.corpo_progress_title = "Despliegue CORPOSALUD en curso (no cierres EMA)".into();
         self.corpo_progress_done = 0;
         self.corpo_progress_total = 1;
         self.corpo_activity_log.clear();
@@ -2129,6 +2137,55 @@ impl App {
             let refreshed = corposalud::inspect_corposalud(dry_run);
             let _ = tx.send(CorpoWorkerMsg::ActionDone {
                 label: "CORPOSALUD: Despliegue Zero-Touch".into(),
+                results,
+                refreshed,
+            });
+        });
+        self.corpo_rx = Some(rx);
+    }
+
+    fn start_corposalud_uninstall(&mut self) {
+        if !self.can_apply() {
+            self.notice = Some(
+                "Se necesitan permisos de administrador para desinstalar el módulo CORPOSALUD."
+                    .into(),
+            );
+            return;
+        }
+        let pkg = self
+            .corpo_report
+            .as_ref()
+            .and_then(|r| r.package.clone())
+            .or_else(corposalud::detect_package);
+        self.corpo_loading = true;
+        self.corpo_confirm_uninstall = false;
+        self.corpo_progress_title = "Desinstalación CORPOSALUD en curso (no cierres EMA)".into();
+        self.corpo_progress_done = 0;
+        self.corpo_progress_total = 9;
+        self.corpo_activity_log.clear();
+        let dry_run = self.dry_run;
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let tx_log = tx.clone();
+            let results = corposalud::uninstall_corposalud_with_log(
+                pkg.as_ref(),
+                dry_run,
+                |done, total, line| {
+                    let _ = tx_log.send(CorpoWorkerMsg::Progress {
+                        done,
+                        total,
+                        line: line.to_string(),
+                    });
+                },
+            );
+            let _ = tx.send(CorpoWorkerMsg::Progress {
+                done: 9,
+                total: 9,
+                line: "[..] Re-auditando estación CORPOSALUD...".into(),
+            });
+            let refreshed = corposalud::inspect_corposalud(dry_run);
+            let _ = tx.send(CorpoWorkerMsg::ActionDone {
+                label: "CORPOSALUD: Desinstalación completa".into(),
                 results,
                 refreshed,
             });
@@ -2237,6 +2294,19 @@ impl App {
         if self.corpo_loading {
             return;
         }
+        if self.corpo_confirm_uninstall {
+            match code {
+                KeyCode::Enter | KeyCode::Char('s') | KeyCode::Char('S') => {
+                    self.corpo_confirm_uninstall = false;
+                    self.start_corposalud_uninstall();
+                }
+                KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
+                    self.corpo_confirm_uninstall = false;
+                }
+                _ => {}
+            }
+            return;
+        }
         let len = self.corpo_report.as_ref().map(|r| r.checks.len()).unwrap_or(0);
         match code {
             KeyCode::Up | KeyCode::Char('k') if len > 0 => {
@@ -2249,6 +2319,17 @@ impl App {
             }
             KeyCode::Char('a') | KeyCode::Char('A') => self.start_corposalud_autofix(),
             KeyCode::Char('d') | KeyCode::Char('D') => self.start_corposalud_deploy(),
+            KeyCode::Char('u') | KeyCode::Char('U') => {
+                if !self.can_apply() {
+                    self.notice = Some(
+                        "Se necesitan permisos de administrador para desinstalar el módulo CORPOSALUD."
+                            .into(),
+                    );
+                } else {
+                    self.corpo_confirm_uninstall = true;
+                    self.detail_scroll = 0;
+                }
+            }
             KeyCode::Char('r') | KeyCode::Char('R') => self.start_corposalud_scan(),
             KeyCode::Char('g') | KeyCode::Char('G') => {
                 if let Some(rep) = self.corpo_report.clone() {
@@ -2258,7 +2339,10 @@ impl App {
                     self.send_ai_turn(rep.to_ai_prompt());
                 }
             }
-            KeyCode::Esc | KeyCode::Char('q') => self.screen = Screen::MainMenu,
+            KeyCode::Esc | KeyCode::Char('q') => {
+                self.corpo_confirm_uninstall = false;
+                self.screen = Screen::MainMenu;
+            }
             _ => {}
         }
     }

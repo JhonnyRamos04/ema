@@ -30,8 +30,13 @@ pub fn draw_corposalud(f: &mut Frame, area: Rect, app: &App) {
 
             let done = app.corpo_progress_done.min(app.corpo_progress_total);
             let total = app.corpo_progress_total.max(1);
+            let progress_title = if app.corpo_progress_title.is_empty() {
+                "Operación CORPOSALUD en curso (no cierres EMA)"
+            } else {
+                app.corpo_progress_title.as_str()
+            };
             let gauge = Gauge::default()
-                .block(titled("Despliegue CORPOSALUD en curso (no cierres EMA)"))
+                .block(titled(progress_title))
                 .gauge_style(Style::default().fg(ACCENT).bg(Color::Black))
                 .ratio(done as f64 / total as f64)
                 .label(format!("{done} de {total} pasos"));
@@ -100,7 +105,38 @@ pub fn draw_corposalud(f: &mut Frame, area: Rect, app: &App) {
     f.render_stateful_widget(list, left, &mut state);
 
     let current = &rep.checks[app.corpo_cursor.min(rep.checks.len().saturating_sub(1))];
-    let mut lines = vec![
+    let mut lines = Vec::new();
+    if app.corpo_confirm_uninstall {
+        lines.extend([
+            Line::from(Span::styled(
+                " CONFIRMAR DESINSTALACIÓN COMPLETA DE CORPOSALUD ",
+                Style::default().fg(Color::Black).bg(BAD).bold(),
+            )),
+            Line::raw(""),
+            Line::from(Span::styled(
+                "Se eliminará de esta PC:",
+                Style::default().fg(BAD).bold(),
+            )),
+            Line::raw("  - Oracle 10g Client (servicios, C:\\Oracle, inventario y registro)"),
+            Line::raw("  - Centura 1.5 (C:\\Centura) y Centura 2.1 (Program Files\\Centura)"),
+            Line::raw("  - Claves de registro de Centura, variable NLS_LANG y entradas de PATH"),
+            Line::raw("  - Fuentes CORPOSALUD (barcoding.ttf, BOD_CR.TTF) y SMB 1.0/CIFS"),
+            Line::raw(""),
+            Line::from(Span::styled(
+                "Se conservan por seguridad: .NET 3.5, formato regional, doPDF y Adobe Reader.",
+                Style::default().fg(MUTED),
+            )),
+            Line::raw(""),
+            Line::from(vec![
+                Span::styled("  [Enter / S] ", Style::default().fg(BAD).bold()),
+                Span::raw("Confirmar y desinstalar   "),
+                Span::styled("[Esc / N] ", Style::default().fg(OK).bold()),
+                Span::raw("Cancelar"),
+            ]),
+            Line::raw(""),
+        ]);
+    }
+    lines.extend([
         Line::from(vec![
             Span::styled(
                 format!(" {} ", current.status.badge()),
@@ -123,11 +159,11 @@ pub fn draw_corposalud(f: &mut Frame, area: Rect, app: &App) {
             Span::styled("Automatizable: ", Style::default().fg(MUTED)),
             Span::styled(
                 if current.auto_fixable {
-                    "Sí (tecla A: Auto-configurar | tecla D: Desplegar paquete)"
+                    "Sí (tecla A: Auto-configurar | D: Desplegar | U: Desinstalar)"
                 } else if rep.package.is_some() {
-                    "Sí con paquete (tecla D: Desplegar Zero-Touch)"
+                    "Sí con paquete (tecla D: Desplegar | U: Desinstalar)"
                 } else {
-                    "Requiere carpeta 'corposalud_pkg' al lado de EMA (tecla D)"
+                    "Requiere 'corposalud_pkg' junto a EMA (D: Desplegar | U: Desinstalar)"
                 },
                 Style::default().fg(if current.auto_fixable || rep.package.is_some() {
                     OK
@@ -136,7 +172,7 @@ pub fn draw_corposalud(f: &mut Frame, area: Rect, app: &App) {
                 }),
             ),
         ]),
-    ];
+    ]);
 
     lines.push(Line::raw(""));
     if let Some(pkg) = &rep.package {

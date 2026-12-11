@@ -152,7 +152,7 @@ pub fn draw_main_menu(f: &mut Frame, area: Rect, app: &App) {
             )));
             lines.push(Line::raw(""));
             lines.push(Line::raw("  + Checklist automático: .NET 3.5, Oracle 10g, Centura 1.5/2.1, SMB 1.0."));
-            lines.push(Line::raw("  + Despliegue Zero-Touch (D) con progreso en vivo desde corposalud_pkg."));
+            lines.push(Line::raw("  + Despliegue Zero-Touch (D) y desinstalación completa (U) con progreso en vivo."));
             lines.push(Line::raw("  + Auto-configura NLS_LANG, OCI32, SMB 1.0 y analiza fallas con EMA IA."));
         }
         _ => {

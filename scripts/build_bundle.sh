@@ -38,9 +38,15 @@ EMA - Paquete Portatil (Win 7 / 10 / 11 + CORPOSALUD Zero-Touch)
    - Entra en "9. Modulo CORPOSALUD"
    - Verifica que diga "Paquete Zero-Touch: Oracle 10g ISO + Centura 1.5 + Centura 2.1..."
    - Presiona la tecla D (Desplegar) y espera a que termine.
+   - Para revertir/desinstalar el modulo CORPOSALUD completo, presiona U (Desinstalar).
 4. Luego conecta a \\10.34.0.1 y crea el acceso directo del sistema en el Escritorio.
 EOF
 
+ZIP_PATH="$ROOT_DIR/dist/ema-windows-bundle.zip"
+rm -f "$ZIP_PATH"
+echo "[EMA] Creating complete archive $ZIP_PATH ..."
+(cd "$ROOT_DIR/dist" && zip -qr "$ZIP_PATH" ema)
+
 echo "[EMA] Bundle ready:"
 du -sh "$BUNDLE_DIR"
-ls -lh "$BUNDLE_DIR"
+ls -lh "$BUNDLE_DIR" "$ZIP_PATH"

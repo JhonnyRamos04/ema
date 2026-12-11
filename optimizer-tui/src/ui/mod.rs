@@ -246,10 +246,13 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
             Screen::Corposalud => {
                 if app.corpo_loading {
                     vec![("", "Ejecutando tareas CORPOSALUD... espera a que termine")]
+                } else if app.corpo_confirm_uninstall {
+                    vec![("Enter/S", "CONFIRMAR DESINSTALACIÓN"), ("Esc/N", "cancelar")]
                 } else {
                     vec![
                         (nav, "ítem"),
                         ("D", "desplegar"),
+                        ("U", "desinstalar"),
                         ("A", "auto-fix"),
                         ("G", "IA"),
                         ("R", "scan"),
@@ -354,6 +357,11 @@ mod tests {
         let corpo_frame = render_to_string(&app, 80, 24);
         assert!(corpo_frame.contains("Checklist CORPOSALUD"));
         assert!(corpo_frame.contains("NLS_LANG"));
+
+        app.corpo_confirm_uninstall = true;
+        let uninstall_frame = render_to_string(&app, 80, 24);
+        assert!(uninstall_frame.contains("CONFIRMAR DESINSTALACIÓN"));
+        app.corpo_confirm_uninstall = false;
     }
 
     #[test]

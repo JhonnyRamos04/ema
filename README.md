@@ -6,12 +6,9 @@ Herramienta portátil de un solo ejecutable en **Rust** para diagnosticar, optim
 
 > Requiere sesión iniciada en GitHub con acceso a este repositorio privado.
 
-| Paquete / Sistema | Archivo | Descarga |
-| --- | --- | --- |
-| **Bundle completo (Win 7 + 10 + 11)** | `ema-windows-bundle.zip` | [Descargar ema-windows-bundle.zip](https://github.com/JhonnyRamos04/ema/releases/latest/download/ema-windows-bundle.zip) |
-| **Paquete CORPOSALUD Zero-Touch** | `corposalud_pkg.zip` | [Descargar corposalud_pkg.zip](https://github.com/JhonnyRamos04/ema/releases/latest/download/corposalud_pkg.zip) |
-| **Windows 10 / 11** (32 y 64 bits) | `ema-win10-11.exe` | [Descargar ema-win10-11.exe](https://github.com/JhonnyRamos04/ema/releases/latest/download/ema-win10-11.exe) |
-| **Windows 7 SP1** (32 y 64 bits) | `ema-win7.exe` | [Descargar ema-win7.exe](https://github.com/JhonnyRamos04/ema/releases/latest/download/ema-win7.exe) |
+| Paquete | Contenido | Archivo | Descarga |
+| --- | --- | --- | --- |
+| **Paquete completo (Win 7 + 10 + 11 + CORPOSALUD)** | `ema-win10-11.exe`, `ema-win7.exe` y `corposalud_pkg/` | `ema-windows-bundle.zip` | [Descargar ema-windows-bundle.zip](https://github.com/JhonnyRamos04/ema/releases/latest/download/ema-windows-bundle.zip) |
 
 Ver todas las versiones en [GitHub Releases](https://github.com/JhonnyRamos04/ema/releases).
 
@@ -19,10 +16,9 @@ Ver todas las versiones en [GitHub Releases](https://github.com/JhonnyRamos04/em
 
 ## Uso rápido
 
-1. Descargar `ema-windows-bundle.zip` y descomprimirlo en el pendrive o carpeta local.
-2. *(Opcional — CORPOSALUD)* Descargar `corposalud_pkg.zip` y descomprimir la carpeta `corposalud_pkg/` **al lado de `ema-win10-11.exe`**.
-3. Ejecutar con **clic derecho → Ejecutar como administrador**.
-4. Navegar con `↑ / ↓`, `Enter`, `PgUp / PgDn` (scroll en ventanas chicas) y `Esc` para volver.
+1. Descargar `ema-windows-bundle.zip` y descomprimirlo completo en el pendrive o carpeta local.
+2. Ejecutar el binario correspondiente (`ema-win10-11.exe` o `ema-win7.exe`) con **clic derecho → Ejecutar como administrador**.
+3. Navegar con `↑ / ↓`, `Enter`, `PgUp / PgDn` (scroll en ventanas chicas) y `Esc` para volver.
 
 Opciones CLI:
 
@@ -44,7 +40,7 @@ ema-win10-11.exe --help               # Muestra ayuda
 6. **Conectar Impresora de Red:** parches `0x0000011b` / RPC / Point & Print, guardado persistente de credenciales (`cmdkey`), descubrimiento en red (`F3`), selector de drivers universales (`F2`, `.inf` opcional), puerto local UNC, TCP/IP directo y página de prueba (`P`).
 7. **Asistente IA (EMA):** soporte técnico con Gemini, detección automática de proxy o conexión directa (WinINET `HKCU`/`HKLM`, WinHTTP y env) y base offline.
 8. **Historial de cambios:** auditoría local en `optimizer_history.jsonl`.
-9. **Módulo CORPOSALUD:** checklist automático, auto-configuración Windows (`A`) y despliegue **Zero-Touch (`D`)** con progreso en vivo desde `corposalud_pkg/` (Oracle 10g silencioso, Centura 1.5/2.1, `SQL.INI`, `tnsnames.ora`, fuentes, registro, `PATH`, `ociw32.dll`, `.NET 3.5` y `SMB 1.0`).
+9. **Módulo CORPOSALUD:** checklist automático, auto-configuración Windows (`A`), despliegue **Zero-Touch (`D`)** con progreso en vivo desde `corposalud_pkg/` (Oracle 10g silencioso, Centura 1.5/2.1, `SQL.INI`, `tnsnames.ora`, fuentes, registro, `PATH`, `ociw32.dll`, `.NET 3.5` y `SMB 1.0`) y **desinstalación completa (`U`)** con confirmación previa.
 10. **Reparación Rápida (`0`):** limpieza/reinicio de Cola de Impresión, reset de red/DNS/Winsock, `sfc /scannow` y `DISM /RestoreHealth` en 1 clic con progreso en vivo.
 
 ---
