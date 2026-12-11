@@ -1,4 +1,4 @@
-use crate::modules::corposalud::{self, CorpoActionResult, CorpoReport};
+use crate::modules::corposalud::{self, CorpoActionResult, CorpoReport, DeployOptions};
 use crate::modules::disks::{self, DiskReport};
 use crate::modules::gemini::{
     self, AiAnswer, AiTurn, FOLLOWUP_OPTIONS, MAX_ITERATIONS, PRESET_PROBLEMS,
@@ -354,6 +354,9 @@ pub struct App {
     pub corpo_progress_total: usize,
     pub corpo_activity_log: Vec<String>,
     pub corpo_confirm_uninstall: bool,
+    pub corpo_deploy_select: bool,
+    pub corpo_deploy_opts: Option<DeployOptions>,
+    pub corpo_deploy_cursor: usize,
     pub corpo_report: Option<CorpoReport>,
     pub corpo_cursor: usize,
     pub corpo_last_actions: Vec<CorpoActionResult>,
@@ -446,6 +449,9 @@ impl App {
             corpo_progress_total: 0,
             corpo_activity_log: Vec::new(),
             corpo_confirm_uninstall: false,
+            corpo_deploy_select: false,
+            corpo_deploy_opts: None,
+            corpo_deploy_cursor: 0,
             corpo_report: None,
             corpo_cursor: 0,
             corpo_last_actions: Vec::new(),
@@ -2091,7 +2097,35 @@ impl App {
         self.corpo_rx = Some(rx);
     }
 
-    fn start_corposalud_deploy(&mut self) {
+    fn open_corposalud_deploy_selector(&mut self) {
+        if !self.can_apply() {
+            self.notice = Some(
+                "Se necesitan permisos de administrador para desplegar el paquete CORPOSALUD."
+                    .into(),
+            );
+            return;
+        }
+        let Some(pkg) = self
+            .corpo_report
+            .as_ref()
+            .and_then(|r| r.package.clone())
+            .or_else(corposalud::detect_package)
+        else {
+            self.notice = Some(
+                "No se detectó la carpeta 'corposalud_pkg' junto a EMA. Cópiala al lado del .exe."
+                    .into(),
+            );
+            return;
+        };
+        let opts = DeployOptions::smart_defaults(self.corpo_report.as_ref(), &pkg);
+        self.corpo_deploy_opts = Some(opts);
+        self.corpo_deploy_cursor = 0;
+        self.corpo_deploy_select = true;
+        self.corpo_confirm_uninstall = false;
+        self.detail_scroll = 0;
+    }
+
+    fn start_corposalud_deploy(&mut self, opts: DeployOptions) {
         if !self.can_apply() {
             self.notice = Some(
                 "Se necesitan permisos de administrador para desplegar el paquete CORPOSALUD."
@@ -2113,6 +2147,7 @@ impl App {
         };
         self.corpo_loading = true;
         self.corpo_confirm_uninstall = false;
+        self.corpo_deploy_select = false;
         self.corpo_progress_title = "Despliegue CORPOSALUD en curso (no cierres EMA)".into();
         self.corpo_progress_done = 0;
         self.corpo_progress_total = 1;
@@ -2121,14 +2156,18 @@ impl App {
         let (tx, rx) = mpsc::channel();
         thread::spawn(move || {
             let tx_log = tx.clone();
-            let results =
-                corposalud::deploy_zero_touch_package_with_log(&pkg, dry_run, |done, total, line| {
+            let results = corposalud::deploy_zero_touch_package_with_options(
+                &pkg,
+                &opts,
+                dry_run,
+                |done, total, line| {
                     let _ = tx_log.send(CorpoWorkerMsg::Progress {
                         done,
                         total,
                         line: line.to_string(),
                     });
-                });
+                },
+            );
             let _ = tx.send(CorpoWorkerMsg::Progress {
                 done: 1,
                 total: 1,
@@ -2136,7 +2175,7 @@ impl App {
             });
             let refreshed = corposalud::inspect_corposalud(dry_run);
             let _ = tx.send(CorpoWorkerMsg::ActionDone {
-                label: "CORPOSALUD: Despliegue Zero-Touch".into(),
+                label: "CORPOSALUD: Despliegue selectivo".into(),
                 results,
                 refreshed,
             });
@@ -2294,6 +2333,64 @@ impl App {
         if self.corpo_loading {
             return;
         }
+        if self.corpo_deploy_select {
+            const OPT_COUNT: usize = 9;
+            match code {
+                KeyCode::Up | KeyCode::Char('k') => {
+                    self.corpo_deploy_cursor = (self.corpo_deploy_cursor + OPT_COUNT - 1) % OPT_COUNT;
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    self.corpo_deploy_cursor = (self.corpo_deploy_cursor + 1) % OPT_COUNT;
+                }
+                KeyCode::Char(' ') => {
+                    if let (Some(opts), Some(pkg)) = (
+                        self.corpo_deploy_opts.as_mut(),
+                        self.corpo_report
+                            .as_ref()
+                            .and_then(|r| r.package.clone())
+                            .or_else(corposalud::detect_package),
+                    ) {
+                        opts.toggle(self.corpo_deploy_cursor, &pkg);
+                    }
+                }
+                KeyCode::Char('t') | KeyCode::Char('T') => {
+                    if let Some(pkg) = self
+                        .corpo_report
+                        .as_ref()
+                        .and_then(|r| r.package.clone())
+                        .or_else(corposalud::detect_package)
+                    {
+                        self.corpo_deploy_opts = Some(DeployOptions::all_for_package(&pkg));
+                    }
+                }
+                KeyCode::Char('f') | KeyCode::Char('F') => {
+                    if let Some(pkg) = self
+                        .corpo_report
+                        .as_ref()
+                        .and_then(|r| r.package.clone())
+                        .or_else(corposalud::detect_package)
+                    {
+                        self.corpo_deploy_opts =
+                            Some(DeployOptions::smart_defaults(self.corpo_report.as_ref(), &pkg));
+                    }
+                }
+                KeyCode::Enter => {
+                    if let Some(opts) = self.corpo_deploy_opts.clone() {
+                        if opts.any_selected() {
+                            self.corpo_deploy_select = false;
+                            self.start_corposalud_deploy(opts);
+                        } else {
+                            self.notice = Some("Marca al menos un componente con Espacio.".into());
+                        }
+                    }
+                }
+                KeyCode::Esc | KeyCode::Char('q') => {
+                    self.corpo_deploy_select = false;
+                }
+                _ => {}
+            }
+            return;
+        }
         if self.corpo_confirm_uninstall {
             match code {
                 KeyCode::Enter | KeyCode::Char('s') | KeyCode::Char('S') => {
@@ -2318,7 +2415,7 @@ impl App {
                 self.detail_scroll = 0;
             }
             KeyCode::Char('a') | KeyCode::Char('A') => self.start_corposalud_autofix(),
-            KeyCode::Char('d') | KeyCode::Char('D') => self.start_corposalud_deploy(),
+            KeyCode::Char('d') | KeyCode::Char('D') => self.open_corposalud_deploy_selector(),
             KeyCode::Char('u') | KeyCode::Char('U') => {
                 if !self.can_apply() {
                     self.notice = Some(

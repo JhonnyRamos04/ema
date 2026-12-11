@@ -308,146 +308,402 @@ fn collect_files_with_ext(dir: &Path, exts: &[&str]) -> Vec<PathBuf> {
 /// 5. Centura registry import + Machine `PATH` update
 /// 6. Fonts installation (`C:\Windows\Fonts` + registry)
 /// 7. Optional extras (`doPDF`, `Adobe Reader`)
-#[cfg(test)]
-pub fn deploy_zero_touch_package(pkg: &CorpoPackageInfo, dry_run: bool) -> Vec<CorpoActionResult> {
-    deploy_zero_touch_package_with_log(pkg, dry_run, |_, _, _| {})
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeployOptions {
+    pub oracle: bool,
+    pub centura_15: bool,
+    pub centura_21: bool,
+    pub runtime_dlls: bool,
+    pub fonts_and_reg: bool,
+    pub windows_config: bool,
+    pub smb1: bool,
+    pub netfx3: bool,
+    pub extras: bool,
 }
 
-/// Executes the full CORPOSALUD Zero-Touch deployment while streaming live step progress.
-pub fn deploy_zero_touch_package_with_log<F: FnMut(usize, usize, &str)>(
+#[derive(Debug, Clone)]
+pub struct DeployOptionRow {
+    pub label: String,
+    pub status_hint: &'static str,
+    pub selected: bool,
+    pub available: bool,
+}
+
+impl DeployOptions {
+    pub fn all_for_package(pkg: &CorpoPackageInfo) -> Self {
+        Self {
+            oracle: pkg.oracle_zip.is_some() || pkg.oracle_iso.is_some(),
+            centura_15: pkg.centura_15_zip.is_some(),
+            centura_21: pkg.centura_21_zip.is_some(),
+            runtime_dlls: !pkg.dll_files.is_empty(),
+            fonts_and_reg: !pkg.font_files.is_empty() || !pkg.reg_files.is_empty(),
+            windows_config: true,
+            smb1: true,
+            netfx3: false,
+            extras: !pkg.extra_installers.is_empty(),
+        }
+    }
+
+    /// Pre-selects only missing/pending components and skips already-installed ones
+    /// (and keeps slow DISM `.NET 3.5` unchecked when using `oracle_10g.zip` or already OK).
+    pub fn smart_defaults(report: Option<&CorpoReport>, pkg: &CorpoPackageInfo) -> Self {
+        let is_ok = |needle: &str| -> bool {
+            report
+                .map(|r| {
+                    r.checks
+                        .iter()
+                        .any(|c| c.title.contains(needle) && c.status == CheckStatus::Ok)
+                })
+                .unwrap_or(false)
+        };
+        let has_oracle = pkg.oracle_zip.is_some() || pkg.oracle_iso.is_some();
+        let netfx3_ok = is_ok(".NET Framework 3.5");
+        Self {
+            oracle: has_oracle && !is_ok("Oracle 10g"),
+            centura_15: pkg.centura_15_zip.is_some() && !is_ok("Centura 1.5"),
+            centura_21: pkg.centura_21_zip.is_some() && !is_ok("Centura 2.1"),
+            runtime_dlls: !pkg.dll_files.is_empty() && !is_ok("DLLs runtime"),
+            fonts_and_reg: !pkg.font_files.is_empty() || !pkg.reg_files.is_empty(),
+            windows_config: true,
+            smb1: !is_ok("SMB 1.0"),
+            // .NET 3.5 via DISM can stall on slow networks/proxies and is NOT required for oracle_10g.zip
+            netfx3: !netfx3_ok && pkg.oracle_zip.is_none() && pkg.oracle_iso.is_some(),
+            extras: !pkg.extra_installers.is_empty(),
+        }
+    }
+
+    pub fn any_selected(&self) -> bool {
+        self.oracle
+            || self.centura_15
+            || self.centura_21
+            || self.runtime_dlls
+            || self.fonts_and_reg
+            || self.windows_config
+            || self.smb1
+            || self.netfx3
+            || self.extras
+    }
+
+    pub fn rows(&self, report: Option<&CorpoReport>, pkg: &CorpoPackageInfo) -> Vec<DeployOptionRow> {
+        let is_ok = |needle: &str| -> bool {
+            report
+                .map(|r| {
+                    r.checks
+                        .iter()
+                        .any(|c| c.title.contains(needle) && c.status == CheckStatus::Ok)
+                })
+                .unwrap_or(false)
+        };
+        let has_oracle = pkg.oracle_zip.is_some() || pkg.oracle_iso.is_some();
+        let ora_src = if pkg.oracle_zip.is_some() {
+            "Oracle 10g Client (oracle_10g.zip + tnsnames.ora)"
+        } else {
+            "Oracle 10g Client (ORACLE10G.iso + tnsnames.ora)"
+        };
+        vec![
+            DeployOptionRow {
+                label: ora_src.into(),
+                status_hint: if !has_oracle {
+                    "no en paquete"
+                } else if is_ok("Oracle 10g") {
+                    "ya instalado"
+                } else {
+                    "pendiente"
+                },
+                selected: self.oracle && has_oracle,
+                available: has_oracle,
+            },
+            DeployOptionRow {
+                label: "Centura 1.5 — Salud (C:\\Centura + SQL.INI)".into(),
+                status_hint: if pkg.centura_15_zip.is_none() {
+                    "no en paquete"
+                } else if is_ok("Centura 1.5") {
+                    "ya instalado"
+                } else {
+                    "pendiente"
+                },
+                selected: self.centura_15 && pkg.centura_15_zip.is_some(),
+                available: pkg.centura_15_zip.is_some(),
+            },
+            DeployOptionRow {
+                label: "Centura 2.1 — ADM / RRHH (Program Files + SQL.INI)".into(),
+                status_hint: if pkg.centura_21_zip.is_none() {
+                    "no en paquete"
+                } else if is_ok("Centura 2.1") {
+                    "ya instalado"
+                } else {
+                    "pendiente"
+                },
+                selected: self.centura_21 && pkg.centura_21_zip.is_some(),
+                available: pkg.centura_21_zip.is_some(),
+            },
+            DeployOptionRow {
+                label: format!("DLLs runtime 32-bit ({} archivos: MSVCP50/VC++)", pkg.dll_files.len()),
+                status_hint: if pkg.dll_files.is_empty() {
+                    "no en paquete"
+                } else if is_ok("DLLs runtime") {
+                    "ya presentes"
+                } else {
+                    "pendiente"
+                },
+                selected: self.runtime_dlls && !pkg.dll_files.is_empty(),
+                available: !pkg.dll_files.is_empty(),
+            },
+            DeployOptionRow {
+                label: format!(
+                    "Fuentes ({}) + Registro (.reg) + limpiar ociw32.dll",
+                    pkg.font_files.len()
+                ),
+                status_hint: "rápido",
+                selected: self.fonts_and_reg,
+                available: true,
+            },
+            DeployOptionRow {
+                label: "Configuración Windows (NLS_LANG, PATH, regional)".into(),
+                status_hint: "rápido",
+                selected: self.windows_config,
+                available: true,
+            },
+            DeployOptionRow {
+                label: "SMB 1.0 / CIFS (acceso Samba, DISM)".into(),
+                status_hint: if is_ok("SMB 1.0") { "ya activo" } else { "pendiente" },
+                selected: self.smb1,
+                available: true,
+            },
+            DeployOptionRow {
+                label: ".NET Framework 3.5 (DISM — opcional, puede tardar)".into(),
+                status_hint: if is_ok(".NET Framework 3.5") {
+                    "ya instalado"
+                } else {
+                    "opcional"
+                },
+                selected: self.netfx3,
+                available: true,
+            },
+            DeployOptionRow {
+                label: format!("Complementarios en extras/ ({})", pkg.extra_installers.len()),
+                status_hint: if pkg.extra_installers.is_empty() {
+                    "sin archivos"
+                } else {
+                    "opcional"
+                },
+                selected: self.extras && !pkg.extra_installers.is_empty(),
+                available: !pkg.extra_installers.is_empty(),
+            },
+        ]
+    }
+
+    pub fn toggle(&mut self, idx: usize, pkg: &CorpoPackageInfo) {
+        match idx {
+            0 if pkg.oracle_zip.is_some() || pkg.oracle_iso.is_some() => self.oracle = !self.oracle,
+            1 if pkg.centura_15_zip.is_some() => self.centura_15 = !self.centura_15,
+            2 if pkg.centura_21_zip.is_some() => self.centura_21 = !self.centura_21,
+            3 if !pkg.dll_files.is_empty() => self.runtime_dlls = !self.runtime_dlls,
+            4 => self.fonts_and_reg = !self.fonts_and_reg,
+            5 => self.windows_config = !self.windows_config,
+            6 => self.smb1 = !self.smb1,
+            7 => self.netfx3 = !self.netfx3,
+            8 if !pkg.extra_installers.is_empty() => self.extras = !self.extras,
+            _ => {}
+        }
+    }
+}
+
+/// Executes the full CORPOSALUD Zero-Touch deployment from `corposalud_pkg`.
+#[cfg(test)]
+pub fn deploy_zero_touch_package(pkg: &CorpoPackageInfo, dry_run: bool) -> Vec<CorpoActionResult> {
+    let opts = DeployOptions::all_for_package(pkg);
+    deploy_zero_touch_package_with_options(pkg, &opts, dry_run, |_, _, _| {})
+}
+
+/// Executes selected CORPOSALUD Zero-Touch components while streaming live step progress.
+pub fn deploy_zero_touch_package_with_options<F: FnMut(usize, usize, &str)>(
     pkg: &CorpoPackageInfo,
+    opts: &DeployOptions,
     dry_run: bool,
     mut on_progress: F,
 ) -> Vec<CorpoActionResult> {
     let mut results = Vec::new();
 
+    let run_oracle = opts.oracle && (pkg.oracle_zip.is_some() || pkg.oracle_iso.is_some());
+    let run_c15 = opts.centura_15 && pkg.centura_15_zip.is_some();
+    let run_c21 = opts.centura_21 && pkg.centura_21_zip.is_some();
+    let run_dlls = opts.runtime_dlls && !pkg.dll_files.is_empty();
+    let run_extras = opts.extras && !pkg.extra_installers.is_empty();
+
     // Estimate total steps for the progress bar
-    let has_oracle = pkg.oracle_zip.is_some() || pkg.oracle_iso.is_some();
-    let mut total = 7 // apply_auto_fixes
-        + usize::from(has_oracle)
-        + usize::from(pkg.tnsnames.is_some())
-        + 1 // oracle reg nls_lang
-        + usize::from(pkg.centura_15_zip.is_some())
-        + usize::from(pkg.centura_15_zip.is_some() && pkg.sql_ini_15.is_some())
-        + usize::from(pkg.centura_21_zip.is_some())
-        + usize::from(pkg.centura_21_zip.is_some() && pkg.sql_ini_21.is_some())
-        + 1 // neutralize_oci32
-        + usize::from(!pkg.reg_files.is_empty())
-        + usize::from(has_oracle || pkg.centura_15_zip.is_some() || pkg.centura_21_zip.is_some())
-        + usize::from(!pkg.font_files.is_empty())
-        + usize::from(!pkg.dll_files.is_empty())
-        + pkg.extra_installers.len();
+    let mut total = usize::from(opts.netfx3)
+        + if opts.windows_config { 3 } else { 0 } // NLS_LANG env, oracle reg, regional
+        + if opts.smb1 { 2 } else { 0 } // SMB1 enable + deprecation disable
+        + usize::from(run_oracle)
+        + usize::from((run_oracle || opts.windows_config) && pkg.tnsnames.is_some())
+        + usize::from(run_c15)
+        + usize::from(run_c15 && pkg.sql_ini_15.is_some())
+        + usize::from(run_c21)
+        + usize::from(run_c21 && pkg.sql_ini_21.is_some())
+        + usize::from(opts.fonts_and_reg || run_c15 || run_c21) // neutralize_oci32
+        + usize::from(opts.fonts_and_reg && !pkg.reg_files.is_empty())
+        + usize::from(opts.windows_config || run_oracle || run_c15 || run_c21) // PATH
+        + usize::from(opts.fonts_and_reg && !pkg.font_files.is_empty())
+        + usize::from(run_dlls)
+        + if run_extras { pkg.extra_installers.len() } else { 0 };
     if total == 0 {
         total = 1;
     }
 
-    // 1. Windows-native prerequisites (.NET 3.5, SMB 1.0, NLS_LANG, regional)
-    let auto_res = apply_auto_fixes_with_log(dry_run, |sub_done, _, line| {
-        on_progress(sub_done, total, line);
-    });
-    let mut done = auto_res.len();
-    results.extend(auto_res);
-
+    let mut done = 0usize;
     let push_res = |res: CorpoActionResult,
-                        results: &mut Vec<CorpoActionResult>,
-                        done: &mut usize,
-                        on_progress: &mut F| {
+                    results: &mut Vec<CorpoActionResult>,
+                    done: &mut usize,
+                    on_progress: &mut F| {
         *done += 1;
         let tag = if res.ok { "[OK]" } else { "[ERROR]" };
         on_progress(*done, total, &format!("{tag} {} — {}", res.title, res.detail));
         results.push(res);
     };
 
-    // 2. Oracle 10g Client (prefer pre-captured oracle_10g.zip over legacy 2004 ISO installer)
-    if let Some(ora_zip) = &pkg.oracle_zip {
-        on_progress(done, total, "[..] Desplegando Oracle 10g Client desde oracle_10g.zip...");
-        let r = if !dry_run && cfg!(target_os = "windows") && detect_oracle_home().is_some() {
-            CorpoActionResult {
-                title: "Desplegar Oracle 10g Client (ZIP)".into(),
-                ok: true,
-                detail: "Oracle 10g completo ya está instalado (bin\\ociw32.dll verificado).".into(),
-            }
-        } else {
-            deploy_oracle_from_zip(ora_zip, dry_run)
-        };
+    // 1. Optional slow DISM features (.NET 3.5 & SMB 1.0) — skipped if already active
+    if opts.netfx3 {
+        on_progress(done, total, "[..] Verificando / activando .NET Framework 3.5...");
+        let r = enable_netfx3_if_needed(dry_run);
         push_res(r, &mut results, &mut done, &mut on_progress);
-    } else if let Some(iso) = &pkg.oracle_iso {
-        on_progress(done, total, "[..] Instalando Oracle 10g Client (silencioso, puede tardar 1-3 min)...");
-        let r = if !dry_run && cfg!(target_os = "windows") && detect_oracle_home().is_some() {
-            CorpoActionResult {
-                title: "Oracle 10g Client (silencioso)".into(),
-                ok: true,
-                detail: "Oracle 10g ya está instalado (se omitió reinstalación).".into(),
-            }
-        } else {
-            install_oracle_silent_from_iso(iso, dry_run)
-        };
+    }
+    if opts.smb1 {
+        on_progress(done, total, "[..] Verificando / activando SMB 1.0/CIFS...");
+        let r = enable_smb1_if_needed(dry_run);
+        push_res(r, &mut results, &mut done, &mut on_progress);
+
+        on_progress(done, total, "[..] Desactivando eliminación automática de SMB 1.0...");
+        let r = run_dism_feature(
+            "Desactivar eliminación automática SMB 1.0",
+            &[
+                "/online",
+                "/disable-feature",
+                "/featurename:SMB1Protocol-Deprecation",
+                "/norestart",
+            ],
+            dry_run,
+        );
         push_res(r, &mut results, &mut done, &mut on_progress);
     }
 
-    // 3. Copy tnsnames.ora & re-apply Oracle WOW6432Node NLS_LANG
-    if let Some(tns_src) = &pkg.tnsnames {
-        on_progress(done, total, "[..] Copiando tnsnames.ora en Oracle NETWORK\\ADMIN...");
-        let r = deploy_tnsnames(tns_src, dry_run);
-        push_res(r, &mut results, &mut done, &mut on_progress);
+    // 2. Oracle 10g Client (prefer pre-captured oracle_10g.zip over legacy 2004 ISO installer)
+    if run_oracle {
+        if let Some(ora_zip) = &pkg.oracle_zip {
+            on_progress(done, total, "[..] Desplegando Oracle 10g Client desde oracle_10g.zip...");
+            let r = deploy_oracle_from_zip(ora_zip, dry_run);
+            push_res(r, &mut results, &mut done, &mut on_progress);
+        } else if let Some(iso) = &pkg.oracle_iso {
+            on_progress(done, total, "[..] Instalando Oracle 10g Client (silencioso, puede tardar 1-3 min)...");
+            let r = install_oracle_silent_from_iso(iso, dry_run);
+            push_res(r, &mut results, &mut done, &mut on_progress);
+        }
     }
-    on_progress(done, total, "[..] Configurando NLS_LANG en registro de Oracle...");
-    let r = ensure_oracle_reg_nls_lang(dry_run);
-    push_res(r, &mut results, &mut done, &mut on_progress);
+
+    // 3. Copy tnsnames.ora (when Oracle deployed or Windows config selected)
+    if (run_oracle || opts.windows_config) && pkg.tnsnames.is_some() {
+        if let Some(tns_src) = &pkg.tnsnames {
+            on_progress(done, total, "[..] Copiando tnsnames.ora en Oracle NETWORK\\ADMIN...");
+            let r = deploy_tnsnames(tns_src, dry_run);
+            push_res(r, &mut results, &mut done, &mut on_progress);
+        }
+    }
 
     // 4. Deploy Centura 1.5 & 2.1
     let mut deployed_centura_dirs = Vec::new();
-    if let Some(zip15) = &pkg.centura_15_zip {
-        on_progress(done, total, "[..] Descomprimiendo Centura 1.5 en C:\\Centura...");
-        let res = extract_zip_to(zip15, Path::new(CENTURA_15_DIR), "Desplegar Centura 1.5", dry_run);
-        if res.ok {
-            deployed_centura_dirs.push(CENTURA_15_DIR.to_string());
-        }
-        push_res(res, &mut results, &mut done, &mut on_progress);
-        if let Some(sql15) = &pkg.sql_ini_15 {
-            on_progress(done, total, "[..] Copiando SQL.INI en Centura 1.5...");
-            let r = copy_config_file(
-                sql15,
-                &PathBuf::from(CENTURA_15_DIR).join("SQL.INI"),
-                "Copiar SQL.INI (Centura 1.5)",
-                dry_run,
-            );
-            push_res(r, &mut results, &mut done, &mut on_progress);
-        }
-    }
-
-    if let Some(zip21) = &pkg.centura_21_zip {
-        let target21 = target_centura_21_dir();
-        on_progress(done, total, &format!("[..] Descomprimiendo Centura 2.1 en {target21}..."));
-        let res = extract_zip_to(zip21, Path::new(target21), "Desplegar Centura 2.1", dry_run);
-        if res.ok {
-            deployed_centura_dirs.push(target21.to_string());
-        }
-        push_res(res, &mut results, &mut done, &mut on_progress);
-        if let Some(sql21) = &pkg.sql_ini_21 {
-            on_progress(done, total, "[..] Copiando SQL.INI en Centura 2.1...");
-            let r = copy_config_file(
-                sql21,
-                &PathBuf::from(target21).join("SQL.INI"),
-                "Copiar SQL.INI (Centura 2.1)",
-                dry_run,
-            );
-            push_res(r, &mut results, &mut done, &mut on_progress);
+    if run_c15 {
+        if let Some(zip15) = &pkg.centura_15_zip {
+            on_progress(done, total, "[..] Descomprimiendo Centura 1.5 en C:\\Centura...");
+            let res = extract_zip_to(zip15, Path::new(CENTURA_15_DIR), "Desplegar Centura 1.5", dry_run);
+            if res.ok {
+                deployed_centura_dirs.push(CENTURA_15_DIR.to_string());
+            }
+            push_res(res, &mut results, &mut done, &mut on_progress);
+            if let Some(sql15) = &pkg.sql_ini_15 {
+                on_progress(done, total, "[..] Copiando SQL.INI en Centura 1.5...");
+                let r = copy_config_file(
+                    sql15,
+                    &PathBuf::from(CENTURA_15_DIR).join("SQL.INI"),
+                    "Copiar SQL.INI (Centura 1.5)",
+                    dry_run,
+                );
+                push_res(r, &mut results, &mut done, &mut on_progress);
+            }
         }
     }
 
-    // Neutralize any ociw32.dll after extraction
-    on_progress(done, total, "[..] Verificando limpieza de ociw32.dll...");
-    let r = neutralize_oci32(dry_run);
-    push_res(r, &mut results, &mut done, &mut on_progress);
+    if run_c21 {
+        if let Some(zip21) = &pkg.centura_21_zip {
+            let target21 = target_centura_21_dir();
+            on_progress(done, total, &format!("[..] Descomprimiendo Centura 2.1 en {target21}..."));
+            let res = extract_zip_to(zip21, Path::new(target21), "Desplegar Centura 2.1", dry_run);
+            if res.ok {
+                deployed_centura_dirs.push(target21.to_string());
+            }
+            push_res(res, &mut results, &mut done, &mut on_progress);
+            if let Some(sql21) = &pkg.sql_ini_21 {
+                on_progress(done, total, "[..] Copiando SQL.INI en Centura 2.1...");
+                let r = copy_config_file(
+                    sql21,
+                    &PathBuf::from(target21).join("SQL.INI"),
+                    "Copiar SQL.INI (Centura 2.1)",
+                    dry_run,
+                );
+                push_res(r, &mut results, &mut done, &mut on_progress);
+            }
+        }
+    }
 
-    // 5. Import Centura registry files & ensure Machine PATH includes Centura dirs
-    if !pkg.reg_files.is_empty() {
-        on_progress(done, total, "[..] Importando registro de Centura...");
+    // 5. Fonts, Registry (.reg) & ociw32.dll neutralization
+    if opts.fonts_and_reg && !pkg.reg_files.is_empty() {
+        on_progress(done, total, "[..] Importando registro de Oracle/Centura...");
         let r = import_centura_reg_files(&pkg.reg_files, dry_run);
         push_res(r, &mut results, &mut done, &mut on_progress);
     }
-    if !deployed_centura_dirs.is_empty() || has_oracle {
+    if opts.fonts_and_reg || run_c15 || run_c21 {
+        on_progress(done, total, "[..] Verificando limpieza de ociw32.dll...");
+        let r = neutralize_oci32(dry_run);
+        push_res(r, &mut results, &mut done, &mut on_progress);
+    }
+    if opts.fonts_and_reg && !pkg.font_files.is_empty() {
+        on_progress(done, total, "[..] Instalando fuentes CORPOSALUD...");
+        let r = install_fonts(&pkg.font_files, dry_run);
+        push_res(r, &mut results, &mut done, &mut on_progress);
+    }
+
+    // 6. Fast Windows configuration (NLS_LANG system + Oracle reg, regional, PATH)
+    if opts.windows_config {
+        on_progress(done, total, "[..] Configurando variable de sistema NLS_LANG...");
+        let env_entry = RegistryEntry {
+            path: ENV_REG_PATH,
+            name: "NLS_LANG",
+            value: EXPECTED_NLS_LANG,
+            value_type: RegValueType::String,
+        };
+        let r = match apply_registry(&env_entry, dry_run) {
+            Ok(msg) => CorpoActionResult {
+                title: "Variable de sistema NLS_LANG".into(),
+                ok: true,
+                detail: msg,
+            },
+            Err(e) => CorpoActionResult {
+                title: "Variable de sistema NLS_LANG".into(),
+                ok: false,
+                detail: e,
+            },
+        };
+        push_res(r, &mut results, &mut done, &mut on_progress);
+
+        on_progress(done, total, "[..] Configurando NLS_LANG en registro de Oracle...");
+        let r = ensure_oracle_reg_nls_lang(dry_run);
+        push_res(r, &mut results, &mut done, &mut on_progress);
+
+        on_progress(done, total, "[..] Ajustando formato regional (dd/MM/yyyy, coma decimal)...");
+        let r = apply_regional_format(dry_run);
+        push_res(r, &mut results, &mut done, &mut on_progress);
+    }
+
+    if opts.windows_config || run_oracle || run_c15 || run_c21 {
         on_progress(done, total, "[..] Actualizando PATH del sistema (Oracle + Centura)...");
         let mut path_dirs = Vec::new();
         let ora_home = if dry_run || !cfg!(target_os = "windows") {
@@ -456,31 +712,30 @@ pub fn deploy_zero_touch_package_with_log<F: FnMut(usize, usize, &str)>(
             detect_oracle_home().unwrap_or_else(|| DEFAULT_ORACLE_HOME.to_string())
         };
         path_dirs.push(format!(r"{ora_home}\bin"));
-        path_dirs.extend(deployed_centura_dirs.iter().cloned());
+        if deployed_centura_dirs.is_empty() {
+            path_dirs.extend(detect_centura_dirs());
+        } else {
+            path_dirs.extend(deployed_centura_dirs.iter().cloned());
+        }
         let r = ensure_machine_path_entries(&path_dirs, dry_run);
         push_res(r, &mut results, &mut done, &mut on_progress);
     }
 
-    // 6. Install fonts
-    if !pkg.font_files.is_empty() {
-        on_progress(done, total, "[..] Instalando fuentes CORPOSALUD...");
-        let r = install_fonts(&pkg.font_files, dry_run);
-        push_res(r, &mut results, &mut done, &mut on_progress);
-    }
-
-    // 6b. Deploy 32-bit legacy runtime DLLs (MSVCP50, MSVCP60, CTL3D32, VC++ legacy)
-    if !pkg.dll_files.is_empty() {
+    // 7. Deploy 32-bit legacy runtime DLLs (MSVCP50, MSVCP60, CTL3D32, VC++ legacy)
+    if run_dlls {
         on_progress(done, total, "[..] Instalando DLLs de runtime 32-bit (MSVCP50/VC++)...");
         let r = deploy_runtime_dlls(&pkg.dll_files, dry_run);
         push_res(r, &mut results, &mut done, &mut on_progress);
     }
 
-    // 7. Install optional extras (doPDF, Adobe Reader, etc.)
-    for installer in &pkg.extra_installers {
-        let name = installer.file_name().and_then(|n| n.to_str()).unwrap_or("extra");
-        on_progress(done, total, &format!("[..] Instalando complemento {name}..."));
-        let r = run_extra_installer(installer, dry_run);
-        push_res(r, &mut results, &mut done, &mut on_progress);
+    // 8. Install optional extras (doPDF, Adobe Reader, etc.)
+    if run_extras {
+        for installer in &pkg.extra_installers {
+            let name = installer.file_name().and_then(|n| n.to_str()).unwrap_or("extra");
+            on_progress(done, total, &format!("[..] Instalando complemento {name}..."));
+            let r = run_extra_installer(installer, dry_run);
+            push_res(r, &mut results, &mut done, &mut on_progress);
+        }
     }
 
     results
@@ -1784,13 +2039,9 @@ pub fn apply_auto_fixes_with_log<F: FnMut(usize, usize, &str)>(
         results.push(res);
     };
 
-    // 1. Enable .NET Framework 3.5
-    on_progress(done, total, "[..] Activando .NET Framework 3.5...");
-    let r = run_dism_feature(
-        "Activar .NET Framework 3.5",
-        &["/online", "/enable-feature", "/featurename:NetFx3", "/all", "/norestart"],
-        dry_run,
-    );
+    // 1. Enable .NET Framework 3.5 (skip DISM instantly if already installed)
+    on_progress(done, total, "[..] Verificando .NET Framework 3.5...");
+    let r = enable_netfx3_if_needed(dry_run);
     report_res(r, &mut results, &mut done, &mut on_progress);
 
     // 2. System NLS_LANG environment variable
@@ -1825,20 +2076,9 @@ pub fn apply_auto_fixes_with_log<F: FnMut(usize, usize, &str)>(
     let r = neutralize_oci32(dry_run);
     report_res(r, &mut results, &mut done, &mut on_progress);
 
-    // 5. SMB 1.0/CIFS Client + Server enabled & auto-removal disabled
-    on_progress(done, total, "[..] Activando SMB 1.0/CIFS (Cliente y Servidor)...");
-    let r = run_dism_feature(
-        "Activar SMB 1.0/CIFS (Cliente y Servidor)",
-        &[
-            "/online",
-            "/enable-feature",
-            "/featurename:SMB1Protocol-Client",
-            "/featurename:SMB1Protocol-Server",
-            "/all",
-            "/norestart",
-        ],
-        dry_run,
-    );
+    // 5. SMB 1.0/CIFS Client + Server enabled & auto-removal disabled (skip enable if already active)
+    on_progress(done, total, "[..] Verificando SMB 1.0/CIFS (Cliente y Servidor)...");
+    let r = enable_smb1_if_needed(dry_run);
     report_res(r, &mut results, &mut done, &mut on_progress);
 
     on_progress(done, total, "[..] Desactivando eliminación automática de SMB 1.0...");
@@ -1856,6 +2096,66 @@ pub fn apply_auto_fixes_with_log<F: FnMut(usize, usize, &str)>(
 
     // 6. Regional format (Venezuela / LatAm: dd/MM/yyyy, decimal ",", miles ".")
     on_progress(done, total, "[..] Ajustando formato regional (dd/MM/yyyy, coma decimal)...");
+    let r = apply_regional_format(dry_run);
+    report_res(r, &mut results, &mut done, &mut on_progress);
+
+    results
+}
+
+fn is_netfx3_installed() -> bool {
+    reg_query_value(
+        r"HKLM\SOFTWARE\Microsoft\NET Framework Setup\NDP\v3.5",
+        "Install",
+    )
+    .map(|v| v == "0x1" || v == "1")
+    .unwrap_or(false)
+}
+
+fn is_smb1_enabled() -> bool {
+    reg_query_value(r"HKLM\SYSTEM\CurrentControlSet\Services\mrxsmb10", "Start")
+        .as_deref()
+        .map(|v| v != "0x4" && v != "4")
+        .unwrap_or(false)
+}
+
+fn enable_netfx3_if_needed(dry_run: bool) -> CorpoActionResult {
+    if !dry_run && cfg!(target_os = "windows") && is_netfx3_installed() {
+        return CorpoActionResult {
+            title: "Activar .NET Framework 3.5".into(),
+            ok: true,
+            detail: "Ya está instalado y activo (se omitió DISM).".into(),
+        };
+    }
+    run_dism_feature(
+        "Activar .NET Framework 3.5",
+        &["/online", "/enable-feature", "/featurename:NetFx3", "/all", "/norestart"],
+        dry_run,
+    )
+}
+
+fn enable_smb1_if_needed(dry_run: bool) -> CorpoActionResult {
+    if !dry_run && cfg!(target_os = "windows") && is_smb1_enabled() {
+        return CorpoActionResult {
+            title: "Activar SMB 1.0/CIFS (Cliente y Servidor)".into(),
+            ok: true,
+            detail: "SMB 1.0 ya está habilitado (se omitió DISM).".into(),
+        };
+    }
+    run_dism_feature(
+        "Activar SMB 1.0/CIFS (Cliente y Servidor)",
+        &[
+            "/online",
+            "/enable-feature",
+            "/featurename:SMB1Protocol-Client",
+            "/featurename:SMB1Protocol-Server",
+            "/all",
+            "/norestart",
+        ],
+        dry_run,
+    )
+}
+
+fn apply_regional_format(dry_run: bool) -> CorpoActionResult {
     let regional_entries = [
         ("sDecimal", ","),
         ("sThousand", "."),
@@ -1878,7 +2178,7 @@ pub fn apply_auto_fixes_with_log<F: FnMut(usize, usize, &str)>(
             }
         }
     }
-    let r = CorpoActionResult {
+    CorpoActionResult {
         title: "Formato regional (dd/MM/yyyy, coma decimal)".into(),
         ok: reg_ok,
         detail: if reg_ok {
@@ -1890,10 +2190,7 @@ pub fn apply_auto_fixes_with_log<F: FnMut(usize, usize, &str)>(
         } else {
             reg_msgs.join(" | ")
         },
-    };
-    report_res(r, &mut results, &mut done, &mut on_progress);
-
-    results
+    }
 }
 
 fn neutralize_oci32(dry_run: bool) -> CorpoActionResult {
@@ -2681,8 +2978,22 @@ mod tests {
         assert!(pkg.summary_line().contains("2 DLLs"));
 
         let res = deploy_zero_touch_package(&pkg, true);
-        assert!(res.len() >= 16);
+        assert!(res.len() >= 14);
         assert!(res.iter().all(|r| r.ok));
+
+        // Selective deploy: only Oracle + DLLs, skipping .NET 3.5, SMB1, Centura
+        let mut partial = DeployOptions::all_for_package(&pkg);
+        partial.centura_15 = false;
+        partial.centura_21 = false;
+        partial.smb1 = false;
+        partial.netfx3 = false;
+        partial.fonts_and_reg = false;
+        partial.windows_config = false;
+        let partial_res = deploy_zero_touch_package_with_options(&pkg, &partial, true, |_, _, _| {});
+        assert!(partial_res.iter().any(|r| r.title.contains("Oracle")));
+        assert!(partial_res.iter().any(|r| r.title.contains("DLLs")));
+        assert!(!partial_res.iter().any(|r| r.title.contains(".NET")));
+        assert!(!partial_res.iter().any(|r| r.title.contains("Centura 1.5")));
     }
 
     #[test]

@@ -76,6 +76,73 @@ pub fn draw_corposalud(f: &mut Frame, area: Rect, app: &App) {
         return;
     };
 
+    if app.corpo_deploy_select {
+        if let (Some(opts), Some(pkg)) = (&app.corpo_deploy_opts, rep.package.as_ref()) {
+            let [hdr_area, list_area] = Layout::vertical([
+                Constraint::Length(4),
+                Constraint::Min(8),
+            ])
+            .areas(area);
+
+            let hdr = Paragraph::new(vec![
+                Line::from(Span::styled(
+                    "Selecciona qué componentes instalar (los ya instalados vienen desmarcados por defecto):",
+                    Style::default().fg(ACCENT).bold(),
+                )),
+                Line::from(Span::styled(
+                    "Espacio: marcar/desmarcar  |  F: solo faltantes  |  T: todos  |  Enter: INSTALAR  |  Esc: volver",
+                    Style::default().fg(MUTED),
+                )),
+            ])
+            .wrap(Wrap { trim: false })
+            .block(titled("Despliegue Selectivo CORPOSALUD"));
+            f.render_widget(hdr, hdr_area);
+
+            let rows = opts.rows(Some(rep), pkg);
+            let items: Vec<ListItem> = rows
+                .iter()
+                .map(|row| {
+                    let box_span = if !row.available {
+                        Span::styled("[-] ", Style::default().fg(MUTED))
+                    } else if row.selected {
+                        Span::styled("[x] ", Style::default().fg(OK).bold())
+                    } else {
+                        Span::styled("[ ] ", Style::default().fg(MUTED))
+                    };
+                    let label_style = if !row.available {
+                        Style::default().fg(MUTED)
+                    } else if row.selected {
+                        Style::default().fg(Color::White).bold()
+                    } else {
+                        Style::default().fg(MUTED)
+                    };
+                    let hint_color = match row.status_hint {
+                        "ya instalado" | "ya presentes" | "ya activo" => OK,
+                        "pendiente" => WARN,
+                        _ => MUTED,
+                    };
+                    ListItem::new(Line::from(vec![
+                        box_span,
+                        Span::styled(row.label.clone(), label_style),
+                        Span::raw("  "),
+                        Span::styled(format!("({})", row.status_hint), Style::default().fg(hint_color)),
+                    ]))
+                })
+                .collect();
+
+            let selected_count = rows.iter().filter(|r| r.selected).count();
+            let list = List::new(items)
+                .block(titled(&format!(
+                    "Componentes ({selected_count} seleccionados)"
+                )))
+                .highlight_style(Style::default().add_modifier(Modifier::REVERSED))
+                .highlight_symbol("> ");
+            let mut state = ListState::default().with_selected(Some(app.corpo_deploy_cursor));
+            f.render_stateful_widget(list, list_area, &mut state);
+            return;
+        }
+    }
+
     let [left, right] = split_responsive(area, 52, 54);
 
     let items: Vec<ListItem> = rep
