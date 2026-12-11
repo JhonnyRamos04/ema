@@ -428,9 +428,17 @@ pub fn deploy_zero_touch_package_with_log<F: FnMut(usize, usize, &str)>(
         let r = import_centura_reg_files(&pkg.reg_files, dry_run);
         push_res(r, &mut results, &mut done, &mut on_progress);
     }
-    if !deployed_centura_dirs.is_empty() {
-        on_progress(done, total, "[..] Actualizando PATH del sistema...");
-        let r = ensure_machine_path_entries(&deployed_centura_dirs, dry_run);
+    if !deployed_centura_dirs.is_empty() || pkg.oracle_iso.is_some() {
+        on_progress(done, total, "[..] Actualizando PATH del sistema (Oracle + Centura)...");
+        let mut path_dirs = Vec::new();
+        let ora_home = if dry_run || !cfg!(target_os = "windows") {
+            DEFAULT_ORACLE_HOME.to_string()
+        } else {
+            detect_oracle_home().unwrap_or_else(|| DEFAULT_ORACLE_HOME.to_string())
+        };
+        path_dirs.push(format!(r"{ora_home}\bin"));
+        path_dirs.extend(deployed_centura_dirs.iter().cloned());
+        let r = ensure_machine_path_entries(&path_dirs, dry_run);
         push_res(r, &mut results, &mut done, &mut on_progress);
     }
 
@@ -1062,33 +1070,82 @@ fn install_oracle_silent_from_iso(iso_path: &Path, dry_run: bool) -> CorpoAction
             title,
             ok: true,
             detail: format!(
-                "[SIMULADO] Montaría {} y ejecutaría setup.exe -silent -noconfig -ignoreSysPrereqs -waitforcompletion -responseFile admin.rsp",
+                "[SIMULADO] Montaría {}, generaría admin.rsp silencioso (Administrator), esperaría a que termine OUI (javaw.exe) y verificaría bin\\ociw32.dll",
                 iso_path.display()
             ),
         };
     }
 
     let iso_q = ps_quote(&iso_path.display().to_string());
+    let home_q = ps_quote(DEFAULT_ORACLE_HOME);
     let script = format!(
         r#"$ErrorActionPreference='Stop';
 $iso={iso_q};
+$oraHome={home_q};
+$ociCheck=Join-Path $oraHome 'bin\ociw32.dll';
+if ((Test-Path -LiteralPath $oraHome) -and -not (Test-Path -LiteralPath $ociCheck)) {{
+  Remove-Item -LiteralPath $oraHome -Recurse -Force -ErrorAction SilentlyContinue;
+}}
 $img=Mount-DiskImage -ImagePath $iso -PassThru;
 try {{
   Start-Sleep -Seconds 2;
   $drv=(Get-Volume -DiskImage $img | Select-Object -First 1 -ExpandProperty DriveLetter);
   if (-not $drv) {{ throw 'No se pudo obtener la letra de unidad de la ISO.' }}
   $root="${{drv}}:\";
-  $rspSrc=Join-Path $root 'install\admin.rsp';
-  if (-not (Test-Path $rspSrc)) {{ $rspSrc=Join-Path $root 'Response\clientAdmin.rsp' }}
-  $rspTmp=Join-Path $env:TEMP 'ema_oracle_admin.rsp';
-  $content=Get-Content -LiteralPath $rspSrc -Raw;
   $stagePath="${{drv}}:\stage\products.xml";
-  $content=[regex]::Replace($content,'(?m)^FROM_LOCATION=.*$',"FROM_LOCATION=`"$stagePath`"");
-  Set-Content -LiteralPath $rspTmp -Value $content -Encoding ASCII;
+  $rspTmp=Join-Path $env:TEMP 'ema_oracle_admin.rsp';
+  $rspContent=@"
+RESPONSEFILE_VERSION=2.2.1.0.0
+UNIX_GROUP_NAME=" "
+FROM_LOCATION="$stagePath"
+ORACLE_HOME="$oraHome"
+ORACLE_HOME_NAME="OraClient10g_home1"
+TOPLEVEL_COMPONENT={{"oracle.client","10.1.0.2.0"}}
+DEINSTALL_LIST={{"oracle.client","10.1.0.2.0"}}
+SHOW_SPLASH_SCREEN=false
+SHOW_WELCOME_PAGE=false
+SHOW_CUSTOM_TREE_PAGE=false
+SHOW_COMPONENT_LOCATIONS_PAGE=false
+SHOW_SUMMARY_PAGE=false
+SHOW_INSTALL_PROGRESS_PAGE=false
+SHOW_REQUIRED_CONFIG_TOOL_PAGE=false
+SHOW_CONFIG_TOOL_PAGE=false
+SHOW_XML_PREREQ_PAGE=false
+SHOW_RELEASE_NOTES=false
+SHOW_END_SESSION_PAGE=false
+SHOW_EXIT_CONFIRMATION=false
+NEXT_SESSION=false
+NEXT_SESSION_ON_FAIL=false
+ACCEPT_LICENSE_AGREEMENT=true
+SELECTED_LANGUAGES={{"es_ES","en","es"}}
+COMPONENT_LANGUAGES={{"en"}}
+INSTALL_TYPE="Administrator"
+oracle.networking.netca:OPTIONAL_CONFIG_TOOLS="{{}}"
+"@;
+  Set-Content -LiteralPath $rspTmp -Value $rspContent -Encoding ASCII;
   $setup=Join-Path $root 'install\setup.exe';
   if (-not (Test-Path $setup)) {{ $setup=Join-Path $root 'setup.exe' }}
-  $p=Start-Process -FilePath $setup -ArgumentList @('-silent','-noconfig','-ignoreSysPrereqs','-waitforcompletion','-responseFile',"`"$rspTmp`"") -Wait -PassThru;
-  if ($p.ExitCode -ne 0) {{ throw "setup.exe termino con codigo $($p.ExitCode)" }}
+  $beforePids=@(Get-Process -Name 'javaw','java','oui' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id);
+  $p=Start-Process -FilePath $setup -ArgumentList @('-silent','-noconfig','-ignoreSysPrereqs','-responseFile',"`"$rspTmp`"") -PassThru;
+  $p.WaitForExit();
+  # Oracle 10.1 setup.exe spawns javaw.exe (OUI) and exits immediately; wait for OUI to finish BEFORE dismounting ISO!
+  $ouiPids=@();
+  for ($i=0; $i -lt 30; $i++) {{
+    Start-Sleep -Seconds 1;
+    $cand=@(Get-Process -Name 'javaw','java','oui' -ErrorAction SilentlyContinue | Where-Object {{ $beforePids -notcontains $_.Id }} | Select-Object -ExpandProperty Id);
+    if ($cand.Count -gt 0) {{
+      $ouiPids=$cand;
+      break;
+    }}
+  }}
+  $deadline=(Get-Date).AddMinutes(15);
+  while ($ouiPids.Count -gt 0 -and (Get-Date) -lt $deadline) {{
+    Start-Sleep -Seconds 3;
+    $ouiPids=@(Get-Process -Id $ouiPids -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id);
+  }}
+  if (-not (Test-Path -LiteralPath $ociCheck)) {{
+    throw "Oracle OUI termino pero falta $ociCheck (revisa %ProgramFiles%\Oracle\Inventory\logs)."
+  }}
 }} finally {{
   Dismount-DiskImage -ImagePath $iso -ErrorAction SilentlyContinue | Out-Null
 }}"#
@@ -1098,7 +1155,7 @@ try {{
         Ok(out) if out.status.success() => CorpoActionResult {
             title,
             ok: true,
-            detail: format!("Oracle 10g Client instalado en {DEFAULT_ORACLE_HOME}."),
+            detail: format!("Oracle 10g Client instalado y verificado en {DEFAULT_ORACLE_HOME}."),
         },
         Ok(out) => {
             let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
@@ -1895,15 +1952,20 @@ pub fn parse_reg_query_value(stdout: &str, value_name: &str) -> Option<String> {
     None
 }
 
+fn is_valid_oracle_home(home: &str) -> bool {
+    let bin = PathBuf::from(home).join("bin");
+    find_file_ci(&bin, &["ociw32.dll", "oraclient10.dll"]).is_some()
+}
+
 fn detect_oracle_home() -> Option<String> {
-    for reg_path in [ORACLE_WOW64_REG_PATH, ORACLE_NATIVE_REG_PATH] {
-        if let Some(val) = reg_query_value(reg_path, "ORACLE_HOME") {
-            if !val.is_empty() && Path::new(&val).exists() {
+    for reg_path in detect_oracle_reg_keys() {
+        if let Some(val) = reg_query_value(&reg_path, "ORACLE_HOME") {
+            if !val.is_empty() && is_valid_oracle_home(&val) {
                 return Some(val);
             }
         }
     }
-    if Path::new(DEFAULT_ORACLE_HOME).exists() {
+    if is_valid_oracle_home(DEFAULT_ORACLE_HOME) {
         return Some(DEFAULT_ORACLE_HOME.to_string());
     }
     None
@@ -1951,8 +2013,16 @@ fn check_oracle_client(oracle_home: Option<&str>) -> CorpoCheck {
         CorpoCheck {
             title: "Oracle 10g Client (Administrador)",
             status: CheckStatus::Ok,
-            detail: format!("Detectado en {home}"),
-            recommendation: "Verifica que la instalación sea tipo 'Administrador'.".into(),
+            detail: format!("Detectado en {home} (bin\\ociw32.dll verificado)."),
+            recommendation: "Sin acción requerida.".into(),
+            auto_fixable: false,
+        }
+    } else if Path::new(DEFAULT_ORACLE_HOME).exists() {
+        CorpoCheck {
+            title: "Oracle 10g Client (Administrador)",
+            status: CheckStatus::Conflict,
+            detail: format!("Instalación incompleta en {DEFAULT_ORACLE_HOME} (falta bin\\ociw32.dll)."),
+            recommendation: "Presiona D para limpiar la instalación incompleta y reinstalar Oracle 10g completo.".into(),
             auto_fixable: false,
         }
     } else {
@@ -1960,7 +2030,7 @@ fn check_oracle_client(oracle_home: Option<&str>) -> CorpoCheck {
             title: "Oracle 10g Client (Administrador)",
             status: CheckStatus::Missing,
             detail: format!("No encontrado en {DEFAULT_ORACLE_HOME} ni en registro."),
-            recommendation: "Instalar manualmente desde la ISO de Oracle 10g (tipo Administrador).".into(),
+            recommendation: "Presiona D (Desplegar Zero-Touch) para instalar Oracle 10g Client desde la ISO.".into(),
             auto_fixable: false,
         }
     }
