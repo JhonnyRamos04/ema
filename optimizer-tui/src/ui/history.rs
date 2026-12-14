@@ -11,6 +11,21 @@ fn titled(title: &str) -> Block<'static> {
 }
 
 pub fn draw_history(f: &mut Frame, area: Rect, app: &App) {
+    if app.undo_running {
+        let [top, tray] = Layout::vertical([Constraint::Min(6), Constraint::Length(10)]).areas(area);
+        let lines = vec![
+            Line::from(Span::styled(
+                "Revirtiendo última optimización de EMA...",
+                Style::default().fg(WARN).bold(),
+            )),
+            Line::raw(""),
+            Line::raw("Restaurando valores originales de registro, servicios y tareas."),
+        ];
+        render_scrollable_paragraph(f, top, "Deshacer cambios", lines, 0);
+        super::optimizer::draw_activity_tray(f, tray, &app.undo_log);
+        return;
+    }
+
     if app.history.is_empty() {
         let lines = vec![
             Line::from(Span::styled(
@@ -64,14 +79,38 @@ pub fn draw_history(f: &mut Frame, area: Rect, app: &App) {
     f.render_stateful_widget(list, left, &mut state);
 
     let entry = &app.history[app.history_cursor];
-    let mut lines = vec![
+    let mut lines = Vec::new();
+    if app.undo_confirm {
+        if let Some(snap) = &app.undo_snapshot {
+            lines.push(Line::from(Span::styled(
+                "CONFIRMAR DESHACER OPTIMIZACIÓN",
+                Style::default().fg(WARN).bold(),
+            )));
+            lines.push(Line::raw(format!("Perfil: {}", snap.summary_line())));
+            lines.push(Line::from(vec![
+                Span::styled(" Enter / S ", Style::default().fg(Color::Black).bg(WARN).bold()),
+                Span::raw(" Sí, revertir   "),
+                Span::styled(" Esc / N ", Style::default().fg(Color::Black).bg(MUTED)),
+                Span::raw(" Cancelar"),
+            ]));
+            lines.push(Line::raw(""));
+        }
+    } else if let Some(snap) = &app.undo_snapshot {
+        lines.push(Line::from(vec![
+            Span::styled("[Z] Deshacer último: ", Style::default().fg(OK).bold()),
+            Span::styled(snap.summary_line(), Style::default().fg(MUTED)),
+        ]));
+        lines.push(Line::raw(""));
+    }
+
+    lines.extend([
         Line::from(Span::styled(entry.profile_used.clone(), Style::default().fg(ACCENT).bold())),
         Line::raw(format!("Fecha (UTC): {}", entry.display_time())),
         Line::raw(format!("Sistema:     {}", entry.detected_os)),
         Line::raw(format!("Respaldo:    {}", entry.restore_point_status)),
         Line::raw(""),
         Line::from(Span::styled("Pasos ejecutados:", Style::default().bold())),
-    ];
+    ]);
 
     for step in &entry.steps {
         let tag = if step.status == "ok" {

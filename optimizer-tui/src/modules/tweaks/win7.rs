@@ -19,6 +19,7 @@ pub fn catalog() -> Vec<Tweak> {
             needs_restart: true,
             in_safe: true,
             in_recommended: true,
+            in_low_end: true,
             actions: vec![
                 reg_dword(TLS12_CLIENT, "Enabled", "1"),
                 reg_dword(TLS12_CLIENT, "DisabledByDefault", "0"),
@@ -40,6 +41,7 @@ pub fn catalog() -> Vec<Tweak> {
             needs_restart: false,
             in_safe: true,
             in_recommended: true,
+            in_low_end: true,
             actions: vec![
                 reg_dword(r"HKLM\SOFTWARE\Microsoft\SQMClient\Windows", "CEIPEnable", "0"),
                 reg_dword(r"HKLM\SOFTWARE\Policies\Microsoft\Windows\DataCollection", "AllowTelemetry", "0"),
@@ -59,6 +61,7 @@ pub fn catalog() -> Vec<Tweak> {
             needs_restart: false,
             in_safe: false,
             in_recommended: true,
+            in_low_end: true,
             actions: vec![svc("RemoteRegistry", "disabled"), svc("WerSvc", "demand")],
         },
         Tweak {
@@ -70,6 +73,7 @@ pub fn catalog() -> Vec<Tweak> {
             needs_restart: true,
             in_safe: false,
             in_recommended: false,
+            in_low_end: true,
             actions: vec![
                 reg_dword(r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\VisualEffects", "VisualFXSetting", "2"),
                 reg_sz(r"HKCU\Control Panel\Desktop\WindowMetrics", "MinAnimate", "0"),
@@ -85,6 +89,7 @@ pub fn catalog() -> Vec<Tweak> {
             needs_restart: false,
             in_safe: true,
             in_recommended: true,
+            in_low_end: true,
             actions: vec![TweakAction::CleanTempFiles],
         },
         Tweak {
@@ -96,6 +101,7 @@ pub fn catalog() -> Vec<Tweak> {
             needs_restart: false,
             in_safe: false,
             in_recommended: false,
+            in_low_end: false,
             actions: vec![TweakAction::Command(CommandAction {
                 program: "dism.exe",
                 args: &["/online", "/cleanup-image", "/spsuperseded", "/hidesp"],

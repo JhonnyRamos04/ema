@@ -14,6 +14,7 @@ pub fn catalog(is_win11: bool) -> Vec<Tweak> {
             needs_restart: false,
             in_safe: true,
             in_recommended: true,
+            in_low_end: true,
             actions: vec![
                 reg_dword(r"HKCU\Software\Microsoft\Windows\CurrentVersion\AdvertisingInfo", "Enabled", "0"),
                 reg_dword(r"HKCU\Software\Microsoft\Windows\CurrentVersion\Privacy", "TailoredExperiencesWithDiagnosticDataEnabled", "0"),
@@ -38,6 +39,7 @@ pub fn catalog(is_win11: bool) -> Vec<Tweak> {
             needs_restart: false,
             in_safe: true,
             in_recommended: true,
+            in_low_end: true,
             actions: vec![
                 task(r"\Microsoft\Windows\Application Experience\Microsoft Compatibility Appraiser"),
                 task(r"\Microsoft\Windows\Application Experience\ProgramDataUpdater"),
@@ -56,6 +58,7 @@ pub fn catalog(is_win11: bool) -> Vec<Tweak> {
             needs_restart: false,
             in_safe: true,
             in_recommended: true,
+            in_low_end: true,
             actions: vec![reg_dword(
                 r"HKLM\SOFTWARE\Policies\Microsoft\Windows\CloudContent",
                 "DisableWindowsConsumerFeatures",
@@ -72,6 +75,7 @@ pub fn catalog(is_win11: bool) -> Vec<Tweak> {
                 needs_restart: true,
                 in_safe: true,
                 in_recommended: true,
+                in_low_end: true,
                 actions: vec![
                     reg_dword(
                         r"HKLM\SOFTWARE\Policies\Microsoft\Dsh",
@@ -95,6 +99,7 @@ pub fn catalog(is_win11: bool) -> Vec<Tweak> {
                 needs_restart: true,
                 in_safe: true,
                 in_recommended: true,
+                in_low_end: true,
                 actions: vec![
                     reg_dword(
                         r"HKLM\SOFTWARE\Policies\Microsoft\Windows\Windows Feeds",
@@ -118,6 +123,7 @@ pub fn catalog(is_win11: bool) -> Vec<Tweak> {
             needs_restart: false,
             in_safe: false,
             in_recommended: true,
+            in_low_end: true,
             actions: vec![
                 reg_dword(r"HKLM\SOFTWARE\Policies\Microsoft\Windows\System", "PublishUserActivities", "0"),
                 reg_dword(r"HKLM\SOFTWARE\Policies\Microsoft\Windows\System", "UploadUserActivities", "0"),
@@ -132,6 +138,7 @@ pub fn catalog(is_win11: bool) -> Vec<Tweak> {
             needs_restart: false,
             in_safe: true,
             in_recommended: true,
+            in_low_end: true,
             actions: vec![reg_dword(
                 r"HKLM\SOFTWARE\Policies\Microsoft\Windows\DeliveryOptimization",
                 "DODownloadMode",
@@ -147,6 +154,7 @@ pub fn catalog(is_win11: bool) -> Vec<Tweak> {
             needs_restart: false,
             in_safe: false,
             in_recommended: true,
+            in_low_end: true,
             actions: vec![
                 reg_dword(r"HKLM\SOFTWARE\Policies\Microsoft\Edge", "BackgroundModeEnabled", "0"),
                 reg_dword(r"HKLM\SOFTWARE\Policies\Microsoft\Edge", "StartupBoostEnabled", "0"),
@@ -161,6 +169,7 @@ pub fn catalog(is_win11: bool) -> Vec<Tweak> {
             needs_restart: false,
             in_safe: false,
             in_recommended: true,
+            in_low_end: true,
             actions: vec![
                 reg_dword(r"HKCU\System\GameConfigStore", "GameDVR_Enabled", "0"),
                 reg_dword(r"HKLM\SOFTWARE\Policies\Microsoft\Windows\GameDVR", "AllowGameDVR", "0"),
@@ -175,7 +184,122 @@ pub fn catalog(is_win11: bool) -> Vec<Tweak> {
             needs_restart: false,
             in_safe: false,
             in_recommended: true,
+            in_low_end: true,
             actions: vec![svc("MapsBroker", "demand"), svc("StorSvc", "demand")],
+        },
+        Tweak {
+            id: "sysmain_hdd",
+            title: "Desactivar SysMain (Superfetch) para mejorar arranque en HDD",
+            description: "Evita que Windows precargue archivos agresivamente al iniciar sesión. Reduce drásticamente el disco al 100% y los arranques lentos en discos mecánicos (HDD) con 4 GB de RAM.",
+            risk: Risk::Safe,
+            reversible: true,
+            needs_restart: false,
+            in_safe: false,
+            in_recommended: false,
+            in_low_end: true,
+            actions: vec![svc("SysMain", "disabled")],
+        },
+        Tweak {
+            id: "search_indexing",
+            title: "Desactivar indexación de búsqueda (Windows Search)",
+            description: "Detiene el indexado continuo del disco duro al iniciar y trabajar. Las búsquedas por contenido dentro de carpetas grandes pueden tardar un poco más, pero libera mucha carga en HDD.",
+            risk: Risk::Moderate,
+            reversible: true,
+            needs_restart: false,
+            in_safe: false,
+            in_recommended: false,
+            in_low_end: true,
+            actions: vec![svc("WSearch", "disabled")],
+        },
+        Tweak {
+            id: "uwp_background_apps",
+            title: "Desactivar apps de Windows en segundo plano",
+            description: "Impide que apps integradas (Tienda, Fotos, Correo, Xbox, etc.) se ejecuten en segundo plano al iniciar sesión, liberando RAM y lectura de disco.",
+            risk: Risk::Safe,
+            reversible: true,
+            needs_restart: false,
+            in_safe: false,
+            in_recommended: true,
+            in_low_end: true,
+            actions: vec![
+                reg_dword(
+                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\BackgroundAccessApplications",
+                    "GlobalUserDisabled",
+                    "1",
+                ),
+                reg_dword(
+                    r"HKLM\SOFTWARE\Policies\Microsoft\Windows\AppPrivacy",
+                    "LetAppsRunInBackground",
+                    "2",
+                ),
+            ],
+        },
+        Tweak {
+            id: "visual_performance_modern",
+            title: "Efectos visuales livianos y sin transparencias",
+            description: "Desactiva transparencias, animaciones de ventanas y de la barra de tareas para aliviar gráficos integrados y liberar memoria en equipos modestos.",
+            risk: Risk::Safe,
+            reversible: true,
+            needs_restart: true,
+            in_safe: false,
+            in_recommended: false,
+            in_low_end: true,
+            actions: vec![
+                reg_dword(
+                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+                    "EnableTransparency",
+                    "0",
+                ),
+                reg_dword(
+                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\VisualEffects",
+                    "VisualFXSetting",
+                    "2",
+                ),
+                reg_sz(r"HKCU\Control Panel\Desktop\WindowMetrics", "MinAnimate", "0"),
+                reg_dword(
+                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced",
+                    "TaskbarAnimations",
+                    "0",
+                ),
+            ],
+        },
+        Tweak {
+            id: "browser_memory_saver",
+            title: "Activar ahorro de RAM en Edge y Chrome",
+            description: "Activa pestañas inactivas (Sleeping Tabs / Memory Saver) y bloquea Chrome en segundo plano para liberar RAM cuando se trabaja con Excel y el navegador abiertos.",
+            risk: Risk::Safe,
+            reversible: true,
+            needs_restart: false,
+            in_safe: false,
+            in_recommended: true,
+            in_low_end: true,
+            actions: vec![
+                reg_dword(r"HKLM\SOFTWARE\Policies\Microsoft\Edge", "SleepingTabsEnabled", "1"),
+                reg_dword(r"HKLM\SOFTWARE\Policies\Microsoft\Edge", "SleepingTabsTimeout", "300"),
+                reg_dword(r"HKLM\SOFTWARE\Policies\Google\Chrome", "HighEfficiencyModeEnabled", "1"),
+                reg_dword(r"HKLM\SOFTWARE\Policies\Google\Chrome", "BackgroundModeEnabled", "0"),
+            ],
+        },
+        Tweak {
+            id: "idle_consumer_services",
+            title: "Reducir servicios ociosos de consumo (Xbox, Fax, Demo)",
+            description: "Pasa servicios de Xbox, Fax, RetailDemo, Informe de errores y red de Media Player a manual o deshabilitado. No afecta red corporativa, impresoras ni Office.",
+            risk: Risk::Safe,
+            reversible: true,
+            needs_restart: false,
+            in_safe: false,
+            in_recommended: true,
+            in_low_end: true,
+            actions: vec![
+                svc("XblAuthManager", "demand"),
+                svc("XblGameSave", "demand"),
+                svc("XboxGipSvc", "demand"),
+                svc("XboxNetApiSvc", "demand"),
+                svc("Fax", "disabled"),
+                svc("WMPNetworkSvc", "disabled"),
+                svc("RetailDemo", "disabled"),
+                svc("WerSvc", "demand"),
+            ],
         },
         Tweak {
             id: "wpbt",
@@ -186,6 +310,7 @@ pub fn catalog(is_win11: bool) -> Vec<Tweak> {
             needs_restart: true,
             in_safe: false,
             in_recommended: true,
+            in_low_end: true,
             actions: vec![reg_dword(
                 r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager",
                 "DisableWpbtExecution",
@@ -201,6 +326,7 @@ pub fn catalog(is_win11: bool) -> Vec<Tweak> {
             needs_restart: false,
             in_safe: false,
             in_recommended: false,
+            in_low_end: false,
             actions: vec![
                 reg_sz(r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\location", "Value", "Deny"),
                 reg_dword(r"HKLM\SYSTEM\Maps", "AutoUpdateEnabled", "0"),
@@ -216,6 +342,7 @@ pub fn catalog(is_win11: bool) -> Vec<Tweak> {
             needs_restart: false,
             in_safe: true,
             in_recommended: true,
+            in_low_end: true,
             actions: vec![TweakAction::CleanTempFiles],
         },
     ];
@@ -230,6 +357,7 @@ pub fn catalog(is_win11: bool) -> Vec<Tweak> {
             needs_restart: false,
             in_safe: false,
             in_recommended: true,
+            in_low_end: true,
             actions: vec![reg_dword(
                 r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced\TaskbarDeveloperSettings",
                 "TaskbarEndTask",
@@ -245,6 +373,7 @@ pub fn catalog(is_win11: bool) -> Vec<Tweak> {
             needs_restart: false,
             in_safe: false,
             in_recommended: false,
+            in_low_end: true,
             actions: vec![
                 reg_sz(r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer", "SettingsPageVisibility", "hide:aicomponents"),
                 reg_dword(r"HKLM\SOFTWARE\Policies\WindowsNotepad", "DisableAIFeatures", "1"),

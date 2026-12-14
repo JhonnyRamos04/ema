@@ -32,16 +32,17 @@ ema-win10-11.exe --help               # Muestra ayuda
 
 ## Módulos incluidos
 
-1. **Optimizar esta PC:** perfiles Seguro, Recomendado y Personalizado con punto de restauración previo, verificación visual en vivo (`[OK]` / `[x/y]` / `[PEND]`), desactivación de clima/widgets (Win 10/11) y parche TLS 1.2 en Win7.
-2. **Apps de inicio:** activación/desactivación reversible de programas al arranque.
+1. **Optimizar esta PC:** perfiles **Recomendado**, **PC Modesta (4 GB / HDD)**, **Básico** y **Personalizado** con punto de restauración nativo previo, **deshacer instantáneo (`Z`)** con respaldo exacto de valores previos, verificación visual en vivo (`[OK]` / `[x/y]` / `[PEND]`), tweaks de RAM y arranque HDD (`SysMain`, `WSearch`, apps UWP en segundo plano, efectos visuales livianos, ahorro de RAM en Edge/Chrome y servicios ociosos), desactivación de clima/widgets (Win 10/11) y parche TLS 1.2 en Win7.
+2. **Apps de inicio:** activación/desactivación reversible de programas al arranque en `HKCU`, `HKLM` (64-bit) y `WOW6432Node` (32-bit).
 3. **Auto Diag + Fallas:** CPU, RAM, discos y errores críticos del Visor de Eventos (últimas 48h).
 4. **Salud de Discos (SMART):** detección de HDD, SATA SSD y M.2 NVMe (temperatura, horas de uso, vida útil SSD y espacio en particiones).
 5. **Explorador de Procesos + VirusTotal:** árbol de procesos, firmas digitales, SHA-256 local y consulta paralela de hashes en VirusTotal.
 6. **Conectar Impresora de Red:** parches `0x0000011b` / RPC / Point & Print, guardado persistente de credenciales (`cmdkey`), descubrimiento en red (`F3`), selector de drivers universales (`F2`, `.inf` opcional), puerto local UNC, TCP/IP directo y página de prueba (`P`).
 7. **Asistente IA (EMA):** soporte técnico con Gemini, detección automática de proxy o conexión directa (WinINET `HKCU`/`HKLM`, WinHTTP y env) y base offline.
-8. **Historial de cambios:** auditoría local en `optimizer_history.jsonl`.
+8. **Historial de cambios:** auditoría local en `optimizer_history.jsonl` y reversión rápida (`Z`) de la última optimización aplicada.
 9. **Módulo CORPOSALUD:** checklist automático (incluyendo DLLs runtime 32-bit), auto-configuración Windows (`A`), despliegue **Zero-Touch (`D`)** en modos **Común (solo faltantes) / Todo / Personalizado** con comparativa en vivo desde `corposalud_pkg/` (`oracle_10g.zip`, Centura 1.5/2.1, DLLs VC++ legacy, `SQL.INI`, `tnsnames.ora`, fuentes, registro, `PATH`, `ociw32.dll`, `SMB 1.0` y `.NET 3.5` opcional) y **desinstalación completa (`U`)** con confirmación previa.
-10. **Reparación Rápida (`0`):** limpieza/reinicio de Cola de Impresión, reset de red/DNS/Winsock, `sfc /scannow` y `DISM /RestoreHealth` en 1 clic con progreso en vivo.
+10. **Reparación Rápida (`0`):** limpieza/reinicio de Cola de Impresión, reset de red/DNS/Winsock, **desinfección rápida de pendrives USB** (recupera archivos ocultos y elimina `autorun.inf` y accesos `.lnk` maliciosos), `sfc /scannow` y `DISM /RestoreHealth` en 1 clic con progreso en vivo.
+11. **Clonar Perfil de Oficina (`C`):** captura en 1 paso el proxy WinINET, unidades de red mapeadas e impresoras de red en `ema_perfil_oficina.json` (en el pendrive) y clona la misma configuración en un equipo nuevo o formateado.
 
 ---
 

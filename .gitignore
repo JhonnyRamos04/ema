@@ -17,4 +17,6 @@ vt_cache.json
 optimizer-tui/vt_cache.json
 optimizer_audit_*.json
 optimizer_history.jsonl
+ema_undo_snapshot.json
+ema_perfil_oficina.json
 *.log

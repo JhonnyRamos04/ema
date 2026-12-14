@@ -3,6 +3,7 @@ pub mod disks;
 pub mod gemini;
 pub mod hardware;
 pub mod network_printers;
+pub mod office_profile;
 pub mod os_detect;
 pub mod processes;
 pub mod repair;

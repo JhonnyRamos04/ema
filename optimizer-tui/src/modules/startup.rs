@@ -3,18 +3,20 @@
 //! Reads HKCU and HKLM Run keys plus our own `DisabledStartup` backup keys so
 //! disabled entries can always be re-enabled in one click without losing their command.
 
-use crate::utils::registry::{is_wow64, system_tool};
-use std::process::Command;
+use crate::utils::registry::{hidden_command, is_wow64, needs_reg64_flag, system_tool};
 
 const HKCU_RUN: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
 const HKCU_BAK: &str = r"HKCU\Software\OptimizerTUI\DisabledStartup";
 const HKLM_RUN: &str = r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run";
 const HKLM_BAK: &str = r"HKLM\SOFTWARE\OptimizerTUI\DisabledStartup";
+const HKLM_WOW64_RUN: &str = r"HKLM\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Run";
+const HKLM_WOW64_BAK: &str = r"HKLM\SOFTWARE\WOW6432Node\OptimizerTUI\DisabledStartup";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StartupScope {
     User,
     System,
+    System32,
 }
 
 impl StartupScope {
@@ -22,6 +24,7 @@ impl StartupScope {
         match self {
             StartupScope::User => "Usuario",
             StartupScope::System => "Sistema",
+            StartupScope::System32 => "Sistema (32-bit)",
         }
     }
 
@@ -29,6 +32,7 @@ impl StartupScope {
         match self {
             StartupScope::User => HKCU_RUN,
             StartupScope::System => HKLM_RUN,
+            StartupScope::System32 => HKLM_WOW64_RUN,
         }
     }
 
@@ -36,6 +40,7 @@ impl StartupScope {
         match self {
             StartupScope::User => HKCU_BAK,
             StartupScope::System => HKLM_BAK,
+            StartupScope::System32 => HKLM_WOW64_BAK,
         }
     }
 }
@@ -92,9 +97,16 @@ pub fn list_startup_apps(dry_run: bool) -> Vec<StartupApp> {
             StartupApp {
                 name: "AdobeGCInvoker".into(),
                 command: r#""C:\Program Files (x86)\Common Files\Adobe\AdobeGCClient\AGCInvokerUtility.exe""#.into(),
-                scope: StartupScope::System,
+                scope: StartupScope::System32,
                 originally_enabled: false,
                 enabled: false,
+            },
+            StartupApp {
+                name: "SunJavaUpdateSched".into(),
+                command: r#""C:\Program Files (x86)\Common Files\Java\Java Update\jusched.exe""#.into(),
+                scope: StartupScope::System32,
+                originally_enabled: true,
+                enabled: true,
             },
         ];
     }
@@ -103,6 +115,7 @@ pub fn list_startup_apps(dry_run: bool) -> Vec<StartupApp> {
     for (scope, run_key, bak_key) in [
         (StartupScope::User, HKCU_RUN, HKCU_BAK),
         (StartupScope::System, HKLM_RUN, HKLM_BAK),
+        (StartupScope::System32, HKLM_WOW64_RUN, HKLM_WOW64_BAK),
     ] {
         for (name, command) in query_run_key(run_key) {
             apps.push(StartupApp {
@@ -145,9 +158,9 @@ pub fn apply_startup_change(app: &StartupApp, dry_run: bool) -> Result<String, S
     };
 
     // 1. Copy to destination key first (never lose the command).
-    let mut add = Command::new(system_tool("reg.exe"));
+    let mut add = hidden_command(system_tool("reg.exe"));
     add.args(["add", dst_key, "/v", &app.name, "/t", "REG_SZ", "/d", &app.command, "/f"]);
-    if is_wow64() {
+    if needs_reg64_flag(dst_key, is_wow64()) {
         add.arg("/reg:64");
     }
     let out_add = add
@@ -159,9 +172,9 @@ pub fn apply_startup_change(app: &StartupApp, dry_run: bool) -> Result<String, S
     }
 
     // 2. Remove from source key.
-    let mut del = Command::new(system_tool("reg.exe"));
+    let mut del = hidden_command(system_tool("reg.exe"));
     del.args(["delete", src_key, "/v", &app.name, "/f"]);
-    if is_wow64() {
+    if needs_reg64_flag(src_key, is_wow64()) {
         del.arg("/reg:64");
     }
     let out_del = del
@@ -180,9 +193,9 @@ pub fn apply_startup_change(app: &StartupApp, dry_run: bool) -> Result<String, S
 }
 
 fn query_run_key(key_path: &str) -> Vec<(String, String)> {
-    let mut cmd = Command::new(system_tool("reg.exe"));
+    let mut cmd = hidden_command(system_tool("reg.exe"));
     cmd.args(["query", key_path]);
-    if is_wow64() {
+    if needs_reg64_flag(key_path, is_wow64()) {
         cmd.arg("/reg:64");
     }
     let Ok(output) = cmd.output() else {
@@ -240,5 +253,14 @@ mod tests {
         assert!(apps[0].is_changed());
         let res = apply_startup_change(&apps[0], true).expect("dry run ok");
         assert!(res.contains("SIMULADO"));
+        assert!(apps.iter().any(|a| a.scope == StartupScope::System32));
+    }
+
+    #[test]
+    fn wow6432node_scope_uses_dedicated_keys_without_reg64() {
+        assert!(StartupScope::System32.run_key().contains("WOW6432Node"));
+        assert!(StartupScope::System32.backup_key().contains("WOW6432Node"));
+        assert!(!needs_reg64_flag(StartupScope::System32.run_key(), true));
+        assert!(needs_reg64_flag(StartupScope::System.run_key(), true));
     }
 }

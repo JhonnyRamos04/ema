@@ -5,6 +5,7 @@ use crate::modules::gemini::{
 };
 use crate::modules::hardware::{self, DiagnosticReport};
 use crate::modules::network_printers::{self, PrinterConfig, PrinterMode, PrinterStep};
+use crate::modules::office_profile::{self, OfficeProfile};
 use crate::modules::os_detect::OsInfo;
 use crate::modules::processes::{self, ProcessEntry, RiskLevel};
 use crate::modules::repair::{self, RepairTask};
@@ -17,6 +18,7 @@ use crate::utils::audit::{
     load_history, now_unix, short_time_now, write_audit_report, AuditReport, AuditStepEntry,
 };
 use crate::utils::rollback;
+use crate::utils::tweak_undo::{self, UndoSnapshot};
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -119,6 +121,7 @@ pub enum Screen {
     PrinterDone,
     Corposalud,
     Repair,
+    OfficeProfile,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -375,6 +378,16 @@ pub struct App {
     pub repair_plan: Vec<usize>,
     pub repair_statuses: Vec<StepStatus>,
     pub repair_log: Vec<String>,
+    pub undo_snapshot: Option<UndoSnapshot>,
+    pub undo_confirm: bool,
+    pub undo_running: bool,
+    pub undo_log: Vec<String>,
+    pub office_profile: Option<OfficeProfile>,
+    pub office_cursor: usize,
+    pub office_confirm_clone: bool,
+    pub office_running: bool,
+    pub office_log: Vec<String>,
+    pub office_status: Option<String>,
     pub detail_scroll: u16,
     pub should_quit: bool,
     rx: Option<Receiver<ProgressMsg>>,
@@ -385,6 +398,8 @@ pub struct App {
     disks_rx: Option<Receiver<DiskReport>>,
     corpo_rx: Option<Receiver<CorpoWorkerMsg>>,
     repair_rx: Option<Receiver<RepairWorkerMsg>>,
+    undo_rx: Option<Receiver<UndoWorkerMsg>>,
+    office_rx: Option<Receiver<OfficeWorkerMsg>>,
     proc_rx: Option<Receiver<Vec<ProcessEntry>>>,
     vt_rx: Option<Receiver<VtScanMsg>>,
     vt_cancel: Option<Arc<AtomicBool>>,
@@ -471,6 +486,16 @@ impl App {
             repair_plan: Vec::new(),
             repair_statuses,
             repair_log: Vec::new(),
+            undo_snapshot: tweak_undo::load_undo_snapshot(),
+            undo_confirm: false,
+            undo_running: false,
+            undo_log: Vec::new(),
+            office_profile: office_profile::load_office_profile(),
+            office_cursor: 0,
+            office_confirm_clone: false,
+            office_running: false,
+            office_log: Vec::new(),
+            office_status: None,
             detail_scroll: 0,
             should_quit: false,
             rx: None,
@@ -481,6 +506,8 @@ impl App {
             disks_rx: None,
             corpo_rx: None,
             repair_rx: None,
+            undo_rx: None,
+            office_rx: None,
             proc_rx: None,
             vt_rx: None,
             vt_cancel: None,
@@ -646,6 +673,7 @@ impl App {
             Screen::PrinterConfirm => self.on_key_printer_confirm(key.code),
             Screen::Corposalud => self.on_key_corposalud(key.code),
             Screen::Repair => self.on_key_repair(key.code),
+            Screen::OfficeProfile => self.on_key_office_profile(key.code),
         }
 
         if self.screen != prev_screen {
@@ -654,7 +682,7 @@ impl App {
     }
 
     fn on_key_main_menu(&mut self, code: KeyCode) {
-        const ITEMS: usize = 10;
+        const ITEMS: usize = 11;
         match code {
             KeyCode::Up | KeyCode::Char('k') => self.menu_index = (self.menu_index + ITEMS - 1) % ITEMS,
             KeyCode::Down | KeyCode::Char('j') => self.menu_index = (self.menu_index + 1) % ITEMS,
@@ -668,8 +696,11 @@ impl App {
             KeyCode::Char('8') => self.menu_index = 7,
             KeyCode::Char('9') => self.menu_index = 8,
             KeyCode::Char('0') => self.menu_index = 9,
+            KeyCode::Char('c') | KeyCode::Char('C') => self.menu_index = 10,
             KeyCode::Enter => match self.menu_index {
                 0 => {
+                    self.undo_snapshot = tweak_undo::load_undo_snapshot();
+                    self.undo_confirm = false;
                     self.screen = Screen::Home;
                     self.start_tweak_scan();
                 }
@@ -699,6 +730,8 @@ impl App {
                 }
                 7 => {
                     self.history = load_history();
+                    self.undo_snapshot = tweak_undo::load_undo_snapshot();
+                    self.undo_confirm = false;
                     self.history_cursor = 0;
                     self.screen = Screen::History;
                 }
@@ -706,9 +739,16 @@ impl App {
                     self.screen = Screen::Corposalud;
                     self.start_corposalud_scan();
                 }
-                _ => {
+                9 => {
                     self.repair_cursor = 0;
                     self.screen = Screen::Repair;
+                }
+                _ => {
+                    self.office_profile = office_profile::load_office_profile();
+                    self.office_confirm_clone = false;
+                    self.office_status = None;
+                    self.office_cursor = 0;
+                    self.screen = Screen::OfficeProfile;
                 }
             },
             KeyCode::Esc | KeyCode::Char('q') => self.should_quit = true,
@@ -717,6 +757,23 @@ impl App {
     }
 
     fn on_key_home(&mut self, code: KeyCode) {
+        if self.undo_running {
+            return;
+        }
+        if self.undo_confirm {
+            match code {
+                KeyCode::Enter | KeyCode::Char('s') | KeyCode::Char('S') => {
+                    self.undo_confirm = false;
+                    self.start_undo_last_run();
+                }
+                KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
+                    self.undo_confirm = false;
+                }
+                _ => {}
+            }
+            return;
+        }
+
         let len = Profile::ALL.len();
         match code {
             KeyCode::Up | KeyCode::Char('k') => self.profile_index = (self.profile_index + len - 1) % len,
@@ -724,6 +781,16 @@ impl App {
             KeyCode::Char('1') => self.profile_index = 0,
             KeyCode::Char('2') => self.profile_index = 1,
             KeyCode::Char('3') => self.profile_index = 2,
+            KeyCode::Char('4') => self.profile_index = 3,
+            KeyCode::Char('z') | KeyCode::Char('Z') => {
+                if self.undo_snapshot.is_none() {
+                    self.notice = Some("No hay optimización reciente guardada para deshacer.".into());
+                } else if !self.can_apply() {
+                    self.notice = Some("Se necesitan permisos de administrador para deshacer cambios.".into());
+                } else {
+                    self.undo_confirm = true;
+                }
+            }
             KeyCode::Enter => {
                 let profile = self.profile();
                 self.selected = tweaks::default_selection(&self.tweaks, profile);
@@ -1648,6 +1715,34 @@ impl App {
     }
 
     fn on_key_history(&mut self, code: KeyCode) {
+        if self.undo_running {
+            return;
+        }
+        if self.undo_confirm {
+            match code {
+                KeyCode::Enter | KeyCode::Char('s') | KeyCode::Char('S') => {
+                    self.undo_confirm = false;
+                    self.start_undo_last_run();
+                }
+                KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
+                    self.undo_confirm = false;
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        if matches!(code, KeyCode::Char('z') | KeyCode::Char('Z')) {
+            if self.undo_snapshot.is_none() {
+                self.notice = Some("No hay optimización reciente guardada para deshacer.".into());
+            } else if !self.can_apply() {
+                self.notice = Some("Se necesitan permisos de administrador para deshacer cambios.".into());
+            } else {
+                self.undo_confirm = true;
+            }
+            return;
+        }
+
         if self.history.is_empty() {
             if matches!(code, KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q')) {
                 self.screen = Screen::MainMenu;
@@ -1667,6 +1762,144 @@ impl App {
             KeyCode::Esc | KeyCode::Char('q') => self.screen = Screen::MainMenu,
             _ => {}
         }
+    }
+
+    fn on_key_office_profile(&mut self, code: KeyCode) {
+        if self.office_running {
+            return;
+        }
+        if self.office_confirm_clone {
+            match code {
+                KeyCode::Enter | KeyCode::Char('s') | KeyCode::Char('S') => {
+                    self.office_confirm_clone = false;
+                    self.start_office_clone();
+                }
+                KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
+                    self.office_confirm_clone = false;
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        match code {
+            KeyCode::Up | KeyCode::Char('k') | KeyCode::Down | KeyCode::Char('j') => {
+                self.office_cursor = if self.office_cursor == 0 { 1 } else { 0 };
+            }
+            KeyCode::Char('1') => self.office_cursor = 0,
+            KeyCode::Char('2') => self.office_cursor = 1,
+            KeyCode::Enter => {
+                if self.office_cursor == 0 {
+                    match office_profile::capture_office_profile(&self.os.raw_caption, self.dry_run) {
+                        Ok((profile, path)) => {
+                            let count = profile.total_items();
+                            self.office_profile = Some(profile);
+                            let msg = format!(
+                                "Perfil guardado ({count} elementos) en {}",
+                                path.display()
+                            );
+                            self.office_status = Some(msg.clone());
+                            self.notice = Some(msg);
+                        }
+                        Err(e) => {
+                            let msg = format!("Error al guardar perfil: {e}");
+                            self.office_status = Some(msg.clone());
+                            self.notice = Some(msg);
+                        }
+                    }
+                } else if self.office_profile.is_none() {
+                    self.notice = Some("Primero guarda un perfil con la opción 1 en una PC configurada.".into());
+                } else if !self.can_apply() {
+                    self.notice = Some("Se necesitan permisos de administrador para clonar el perfil.".into());
+                } else {
+                    self.office_confirm_clone = true;
+                }
+            }
+            KeyCode::Esc | KeyCode::Char('q') => self.screen = Screen::MainMenu,
+            _ => {}
+        }
+    }
+
+    fn start_undo_last_run(&mut self) {
+        let Some(snap) = self.undo_snapshot.clone() else {
+            return;
+        };
+        let os_caption = self.os.raw_caption.clone();
+        let dry_run = self.dry_run;
+        self.undo_running = true;
+        self.undo_log.clear();
+        let (tx, rx) = mpsc::channel();
+        self.undo_rx = Some(rx);
+
+        thread::spawn(move || {
+            let tx_log = tx.clone();
+            let res = tweak_undo::apply_undo_snapshot(&snap, dry_run, |line| {
+                let _ = tx_log.send(UndoWorkerMsg::Log(log_line(line)));
+            });
+            let (status_str, details, ok) = match &res {
+                Ok(lines) => ("ok".to_string(), lines.clone(), true),
+                Err(e) => ("failed".to_string(), vec![e.clone()], false),
+            };
+            if ok {
+                tweak_undo::clear_undo_snapshot();
+            }
+            let report = AuditReport {
+                timestamp_unix: now_unix(),
+                timestamp_text: String::new(),
+                detected_os: os_caption,
+                profile_used: format!("Deshacer: {}", snap.profile_used),
+                dry_run,
+                restore_point_status: "Reversión instantánea EMA".into(),
+                steps: vec![AuditStepEntry {
+                    id: "undo_last_optimization".into(),
+                    title: format!("Revertir {} ({} ajustes)", snap.profile_used, snap.items.len()),
+                    status: status_str,
+                    details,
+                }],
+            };
+            let _ = write_audit_report(&report);
+            let _ = tx.send(UndoWorkerMsg::Finished(res.map(|l| l.len())));
+        });
+    }
+
+    fn start_office_clone(&mut self) {
+        let Some(profile) = self.office_profile.clone() else {
+            return;
+        };
+        let os_caption = self.os.raw_caption.clone();
+        let dry_run = self.dry_run;
+        self.office_running = true;
+        self.office_log.clear();
+        self.office_status = None;
+        let (tx, rx) = mpsc::channel();
+        self.office_rx = Some(rx);
+
+        thread::spawn(move || {
+            let tx_log = tx.clone();
+            let res = office_profile::apply_office_profile(&profile, dry_run, |line| {
+                let _ = tx_log.send(OfficeWorkerMsg::Log(log_line(line)));
+            });
+            let (status_str, details) = match &res {
+                Ok(lines) => ("ok".to_string(), lines.clone()),
+                Err(e) => ("failed".to_string(), vec![e.clone()]),
+            };
+            let report = AuditReport {
+                timestamp_unix: now_unix(),
+                timestamp_text: String::new(),
+                detected_os: os_caption,
+                profile_used: format!("Clonar Perfil: {}", profile.hostname),
+                dry_run,
+                restore_point_status: "Perfil de oficina (proxy/red/impresoras)".into(),
+                steps: vec![AuditStepEntry {
+                    id: "office_profile_clone".into(),
+                    title: format!("Clonar perfil de {}", profile.hostname),
+                    status: status_str,
+                    details,
+                }],
+            };
+            let _ = write_audit_report(&report);
+            let _ = tx.send(OfficeWorkerMsg::Finished(res.map(|l| l.len())));
+        });
     }
 
     fn reset_ai_session(&mut self) {
@@ -2631,6 +2864,7 @@ impl App {
                         ProgressMsg::Finished(path) => {
                             self.run.audit_path = path;
                             self.run.finished = true;
+                            self.undo_snapshot = tweak_undo::load_undo_snapshot();
                             self.screen = Screen::Done;
                             refresh_tweaks = true;
                         }
@@ -3062,7 +3296,80 @@ impl App {
                 self.repair_rx = None;
             }
         }
+
+        if let Some(rx) = &self.undo_rx {
+            let mut done = false;
+            let mut rescan = false;
+            loop {
+                match rx.try_recv() {
+                    Ok(UndoWorkerMsg::Log(line)) => self.undo_log.push(line),
+                    Ok(UndoWorkerMsg::Finished(res)) => {
+                        self.undo_running = false;
+                        self.undo_snapshot = tweak_undo::load_undo_snapshot();
+                        self.history = load_history();
+                        self.notice = Some(match res {
+                            Ok(n) => format!("Optimización revertida: {n} ajustes restaurados."),
+                            Err(e) => format!("Reversión parcial con errores: {e}"),
+                        });
+                        rescan = true;
+                        done = true;
+                        break;
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        self.undo_running = false;
+                        done = true;
+                        break;
+                    }
+                }
+            }
+            if done {
+                self.undo_rx = None;
+            }
+            if rescan {
+                self.start_tweak_scan();
+            }
+        }
+
+        if let Some(rx) = &self.office_rx {
+            let mut done = false;
+            loop {
+                match rx.try_recv() {
+                    Ok(OfficeWorkerMsg::Log(line)) => self.office_log.push(line),
+                    Ok(OfficeWorkerMsg::Finished(res)) => {
+                        self.office_running = false;
+                        let msg = match res {
+                            Ok(n) => format!("Perfil clonado correctamente ({n} pasos aplicados)."),
+                            Err(e) => format!("Error al clonar perfil: {e}"),
+                        };
+                        self.office_status = Some(msg.clone());
+                        self.notice = Some(msg);
+                        done = true;
+                        break;
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        self.office_running = false;
+                        done = true;
+                        break;
+                    }
+                }
+            }
+            if done {
+                self.office_rx = None;
+            }
+        }
     }
+}
+
+enum UndoWorkerMsg {
+    Log(String),
+    Finished(Result<usize, String>),
+}
+
+enum OfficeWorkerMsg {
+    Log(String),
+    Finished(Result<usize, String>),
 }
 
 fn log_line(tag: &str) -> String {
@@ -3101,6 +3408,13 @@ fn spawn_worker(os: OsInfo, jobs: Vec<Tweak>, dry_run: bool, profile: String) ->
         let _ = tx.send(ProgressMsg::RestoreFinished(restore));
 
         if restore_ok {
+            let _ = tx.send(ProgressMsg::Log(log_line(
+                "[DESHACER] Guardando estado original para reversión instantánea...",
+            )));
+            let snap = tweak_undo::capture_snapshot(&profile, &jobs, dry_run);
+            if !snap.items.is_empty() {
+                let _ = tweak_undo::save_undo_snapshot(&snap);
+            }
             for (i, tweak) in jobs.iter().enumerate() {
                 let _ = tx.send(ProgressMsg::StepStarted(i));
                 let tx_log = tx.clone();

@@ -25,16 +25,23 @@ impl Risk {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Profile {
     Recommended,
+    LowEnd,
     Safe,
     Custom,
 }
 
 impl Profile {
-    pub const ALL: [Profile; 3] = [Profile::Recommended, Profile::Safe, Profile::Custom];
+    pub const ALL: [Profile; 4] = [
+        Profile::Recommended,
+        Profile::LowEnd,
+        Profile::Safe,
+        Profile::Custom,
+    ];
 
     pub fn title(&self) -> &'static str {
         match self {
             Profile::Recommended => "Recomendado",
+            Profile::LowEnd => "PC Modesta (4 GB / HDD)",
             Profile::Safe => "Básico (extra seguro)",
             Profile::Custom => "Personalizado",
         }
@@ -43,6 +50,7 @@ impl Profile {
     pub fn summary(&self) -> &'static str {
         match self {
             Profile::Recommended => "PC más rápida y más privacidad.",
+            Profile::LowEnd => "Prioriza RAM libre y arranque rápido.",
             Profile::Safe => "Solo los cambios más seguros.",
             Profile::Custom => "Elige cada cambio (técnicos).",
         }
@@ -80,6 +88,7 @@ pub struct Tweak {
     pub needs_restart: bool,
     pub in_safe: bool,
     pub in_recommended: bool,
+    pub in_low_end: bool,
     pub actions: Vec<TweakAction>,
 }
 
@@ -98,6 +107,7 @@ pub fn default_selection(tweaks: &[Tweak], profile: Profile) -> Vec<bool> {
         .iter()
         .map(|t| match profile {
             Profile::Safe => t.in_safe,
+            Profile::LowEnd => t.in_low_end,
             Profile::Recommended | Profile::Custom => t.in_recommended,
         })
         .collect()
@@ -265,10 +275,42 @@ mod tests {
             for t in &tweaks {
                 if t.in_safe {
                     assert!(t.in_recommended, "{} is safe but not recommended", t.id);
+                    assert!(t.in_low_end, "{} is safe but not in low_end", t.id);
                     assert_eq!(t.risk, Risk::Safe, "{} in safe profile must be Safe", t.id);
                 }
             }
         }
+    }
+
+    #[test]
+    fn low_end_profile_includes_ram_and_boot_tweaks() {
+        let win10 = catalog_for(WindowsVersion::Windows10);
+        let sel = default_selection(&win10, Profile::LowEnd);
+        let active_ids: Vec<&str> = win10
+            .iter()
+            .zip(sel)
+            .filter_map(|(t, on)| on.then_some(t.id))
+            .collect();
+        for expected in [
+            "sysmain_hdd",
+            "search_indexing",
+            "uwp_background_apps",
+            "visual_performance_modern",
+            "browser_memory_saver",
+            "idle_consumer_services",
+        ] {
+            assert!(
+                active_ids.contains(&expected),
+                "LowEnd profile on Win10 must include {expected}"
+            );
+        }
+
+        let win7 = catalog_for(WindowsVersion::Windows7);
+        let sel7 = default_selection(&win7, Profile::LowEnd);
+        assert!(win7
+            .iter()
+            .zip(sel7)
+            .any(|(t, on)| t.id == "visual_performance" && on));
     }
 
     #[test]

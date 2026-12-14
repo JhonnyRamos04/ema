@@ -1,10 +1,11 @@
 //! Quick Windows Repair Module (1-click maintenance tasks).
 //!
-//! Covers the 4 most common field-support repairs on Windows 7 / 10 / 11:
+//! Covers the 5 most common field-support repairs on Windows 7 / 10 / 11:
 //! 1. Print Spooler reset & stuck-job cleanup
 //! 2. Network & DNS reset (flushdns + Winsock + TCP/IP stack)
-//! 3. Windows system files integrity repair (`sfc /scannow`)
-//! 4. Windows image repair (`dism /online /cleanup-image /restorehealth`, Win 10/11)
+//! 3. USB Pendrive disinfection (unhide files + remove malicious `.lnk` & `autorun.inf`)
+//! 4. Windows system files integrity repair (`sfc /scannow`)
+//! 5. Windows image repair (`dism /online /cleanup-image /restorehealth`, Win 10/11)
 
 use crate::modules::os_detect::WindowsVersion;
 use crate::utils::registry::{hidden_command, system_tool};
@@ -15,6 +16,7 @@ use std::path::PathBuf;
 pub enum RepairKind {
     ResetSpooler,
     ResetNetwork,
+    CleanUsbDrives,
     SfcScannow,
     DismRestoreHealth,
 }
@@ -46,6 +48,14 @@ pub fn catalog_for(os: WindowsVersion) -> Vec<RepairTask> {
             duration_hint: "~10 segundos",
             needs_restart: true,
             kind: RepairKind::ResetNetwork,
+        },
+        RepairTask {
+            id: "repair_usb_clean",
+            title: "Desinfectar pendrives USB (archivos ocultos y virus .lnk)",
+            description: "Detecta memorias USB conectadas (nunca toca el disco C:), recupera carpetas y planillas ocultadas por virus (attrib -h -r -s) y elimina accesos directos maliciosos (.lnk) y autorun.inf.",
+            duration_hint: "~10 segundos",
+            needs_restart: false,
+            kind: RepairKind::CleanUsbDrives,
         },
         RepairTask {
             id: "repair_sfc",
@@ -80,6 +90,7 @@ pub fn run_repair_with_log<F: FnMut(&str)>(
     match task.kind {
         RepairKind::ResetSpooler => run_reset_spooler(dry_run, &mut on_log),
         RepairKind::ResetNetwork => run_reset_network(dry_run, &mut on_log),
+        RepairKind::CleanUsbDrives => run_clean_usb_drives(dry_run, &mut on_log),
         RepairKind::SfcScannow => run_sfc_scannow(dry_run, &mut on_log),
         RepairKind::DismRestoreHealth => run_dism_restore_health(dry_run, &mut on_log),
     }
@@ -225,6 +236,173 @@ fn run_dism_restore_health<F: FnMut(&str)>(
     }
 }
 
+/// Parses drive letters (e.g. `E:`, `F:`) from `wmic logicaldisk where drivetype=2 get deviceid`
+/// or PowerShell output, always excluding `C:` as a safety guard.
+pub fn parse_removable_drives(stdout: &str) -> Vec<String> {
+    let mut drives = Vec::new();
+    for raw in stdout.lines() {
+        let token = raw.trim().trim_end_matches('\\').to_ascii_uppercase();
+        if token.len() == 2
+            && token.as_bytes()[0].is_ascii_alphabetic()
+            && token.as_bytes()[1] == b':'
+            && token != "C:"
+            && !drives.contains(&token)
+        {
+            drives.push(token);
+        }
+    }
+    drives
+}
+
+/// Heuristic check on raw `.lnk` binary bytes to flag classic USB shortcut worms
+/// (invoking cmd/powershell/wscript/cscript/mshta/rundll32 or script payloads).
+pub fn is_suspicious_usb_lnk(raw_bytes: &[u8]) -> bool {
+    // Extract ASCII + UTF-16LE lowercase text runs so both encodings are matched.
+    let ascii_lower: String = raw_bytes
+        .iter()
+        .filter(|&&b| (0x20..=0x7e).contains(&b))
+        .map(|&b| (b as char).to_ascii_lowercase())
+        .collect();
+
+    const INDICATORS: &[&str] = &[
+        "cmd.exe",
+        "powershell",
+        "wscript",
+        "cscript",
+        "mshta",
+        "rundll32",
+        "\\system32\\cmd",
+        ".vbs",
+        ".vbe",
+        ".jse",
+        ".wsf",
+        ".bat",
+        "/c ",
+    ];
+    INDICATORS.iter().any(|needle| ascii_lower.contains(needle))
+}
+
+fn detect_usb_drives() -> Vec<String> {
+    if let Ok(out) = hidden_command(system_tool("wmic.exe"))
+        .args(["logicaldisk", "where", "drivetype=2", "get", "deviceid"])
+        .output()
+    {
+        if out.status.success() {
+            let drives = parse_removable_drives(&String::from_utf8_lossy(&out.stdout));
+            if !drives.is_empty() {
+                return drives;
+            }
+        }
+    }
+
+    if let Ok(out) = hidden_command(system_tool("powershell.exe"))
+        .args([
+            "-NoProfile",
+            "-Command",
+            "Get-WmiObject Win32_LogicalDisk -Filter 'DriveType=2' | ForEach-Object { $_.DeviceID }",
+        ])
+        .output()
+    {
+        if out.status.success() {
+            return parse_removable_drives(&String::from_utf8_lossy(&out.stdout));
+        }
+    }
+
+    Vec::new()
+}
+
+fn run_clean_usb_drives<F: FnMut(&str)>(
+    dry_run: bool,
+    on_log: &mut F,
+) -> Result<Vec<String>, String> {
+    on_log("[USB] Buscando pendrives / memorias USB conectadas...");
+    if dry_run || !cfg!(target_os = "windows") {
+        let m1 = "[SIMULADO] Unidad USB E: detectada — eliminados 2 accesos .lnk maliciosos y autorun.inf.".to_string();
+        let m2 = "[SIMULADO] attrib -h -r -s /s /d E:\\*.* — archivos y carpetas ocultas restaurados.".to_string();
+        on_log(&format!("[OK] {m1}"));
+        on_log(&format!("[OK] {m2}"));
+        return Ok(vec![m1, m2]);
+    }
+
+    let drives = detect_usb_drives();
+    if drives.is_empty() {
+        let msg = "No se detectaron pendrives USB conectados (no se modificó ningún disco interno).".to_string();
+        on_log(&format!("[OK] {msg}"));
+        return Ok(vec![msg]);
+    }
+
+    let mut log = Vec::new();
+    for drive in drives {
+        on_log(&format!("[USB] Analizando unidad {drive}\\ ..."));
+        let root = PathBuf::from(format!("{drive}\\"));
+        let mut removed_threats = 0usize;
+
+        // 1. Remove classic autorun.inf if present at USB root.
+        let autorun = root.join("autorun.inf");
+        if autorun.exists() {
+            let _ = hidden_command(system_tool("attrib.exe"))
+                .args(["-h", "-r", "-s", &autorun.to_string_lossy()])
+                .output();
+            if fs::remove_file(&autorun).is_ok() {
+                removed_threats += 1;
+                on_log(&format!("[USB] Eliminado {drive}\\autorun.inf"));
+            }
+        }
+
+        // 2. Scan root for malicious .lnk files (script launchers or masquerading folders).
+        if let Ok(entries) = fs::read_dir(&root) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_file() {
+                    continue;
+                }
+                let is_lnk = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.eq_ignore_ascii_case("lnk"))
+                    .unwrap_or(false);
+                if !is_lnk {
+                    continue;
+                }
+                let stem_has_matching_dir = path
+                    .file_stem()
+                    .map(|stem| root.join(stem).is_dir())
+                    .unwrap_or(false);
+                let suspicious_payload = fs::read(&path)
+                    .map(|bytes| is_suspicious_usb_lnk(&bytes))
+                    .unwrap_or(false);
+
+                if suspicious_payload || stem_has_matching_dir {
+                    let _ = hidden_command(system_tool("attrib.exe"))
+                        .args(["-h", "-r", "-s", &path.to_string_lossy()])
+                        .output();
+                    if fs::remove_file(&path).is_ok() {
+                        removed_threats += 1;
+                        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                            on_log(&format!("[USB] Eliminado acceso malicioso: {drive}\\{name}"));
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Unhide all user folders & files on the USB drive.
+        on_log(&format!("[USB] Restaurando visibilidad de archivos en {drive}\\ ..."));
+        let pattern = format!("{drive}\\*.*");
+        let _ = hidden_command(system_tool("attrib.exe"))
+            .args(["-h", "-r", "-s", "/s", "/d", &pattern])
+            .output();
+
+        let summary = format!(
+            "Unidad {drive}\\ desinfectada: {removed_threats} amenaza(s) .lnk/autorun eliminadas y archivos ocultos restaurados."
+        );
+        on_log(&format!("[OK] {summary}"));
+        log.push(summary);
+    }
+
+    Ok(log)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -233,12 +411,27 @@ mod tests {
     fn win7_excludes_dism_restorehealth_and_dry_run_succeeds() {
         let win7 = catalog_for(WindowsVersion::Windows7);
         assert!(!win7.iter().any(|t| t.kind == RepairKind::DismRestoreHealth));
+        assert!(win7.iter().any(|t| t.kind == RepairKind::CleanUsbDrives));
 
         let win10 = catalog_for(WindowsVersion::Windows10);
-        assert_eq!(win10.len(), 4);
+        assert_eq!(win10.len(), 5);
         for task in &win10 {
             let res = run_repair_with_log(task, true, |_| {});
             assert!(res.is_ok(), "dry run failed for {}", task.id);
         }
+    }
+
+    #[test]
+    fn parses_removable_drives_and_never_includes_c() {
+        let wmic_out = "DeviceID  \r\nC:        \r\nE:        \r\nF:\\       \r\n";
+        assert_eq!(parse_removable_drives(wmic_out), vec!["E:", "F:"]);
+    }
+
+    #[test]
+    fn detects_malicious_usb_lnk_payloads_and_ignores_benign() {
+        let evil = b"\x4c\x00\x00\x00C:\\Windows\\System32\\cmd.exe /c start secret.vbs";
+        let benign = b"\x4c\x00\x00\x00E:\\Planillas\\Nomina_2026.xlsx";
+        assert!(is_suspicious_usb_lnk(evil));
+        assert!(!is_suspicious_usb_lnk(benign));
     }
 }

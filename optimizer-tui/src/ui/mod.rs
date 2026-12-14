@@ -4,6 +4,7 @@ pub mod dashboard;
 pub mod diagnostics;
 pub mod disks;
 pub mod history;
+pub mod office_profile;
 pub mod optimizer;
 pub mod printers;
 pub mod processes;
@@ -150,6 +151,7 @@ pub fn draw(f: &mut Frame, app: &App) {
         Screen::PrinterDone => printers::draw_done(f, body, app),
         Screen::Corposalud => corposalud::draw_corposalud(f, body, app),
         Screen::Repair => repair::draw_repair(f, body, app),
+        Screen::OfficeProfile => office_profile::draw_office_profile(f, body, app),
     }
 
     draw_footer(f, footer, app);
@@ -188,7 +190,17 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
         let scroll = "PgUp/Dn";
         let hints: Vec<(&str, &str)> = match app.screen {
             Screen::MainMenu => vec![(nav, "elegir"), ("Enter", "abrir"), ("Q", "salir")],
-            Screen::Home => vec![(nav, "elegir"), ("Enter", "seguir"), ("R", "verificar"), (scroll, "leer"), ("Esc", "menú")],
+            Screen::Home => {
+                if app.undo_running {
+                    vec![("", "Revirtiendo última optimización... espera unos segundos")]
+                } else if app.undo_confirm {
+                    vec![("Enter/S", "SÍ, DESHACER"), ("Esc/N", "cancelar")]
+                } else if app.undo_snapshot.is_some() {
+                    vec![(nav, "elegir"), ("Enter", "seguir"), ("Z", "deshacer último"), ("R", "verificar"), ("Esc", "menú")]
+                } else {
+                    vec![(nav, "elegir"), ("Enter", "seguir"), ("R", "verificar"), (scroll, "leer"), ("Esc", "menú")]
+                }
+            }
             Screen::Custom => vec![(nav, "mover"), (space, "marcar"), ("R", "verificar"), ("Enter", "seguir"), ("Esc", "volver")],
             Screen::Confirm => vec![("Enter", "EMPEZAR"), (nav, "scroll"), ("Esc", "volver")],
             Screen::Running | Screen::PrinterRunning => vec![("", "Trabajando... no apagues la PC")],
@@ -214,7 +226,17 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
                     vec![("↑↓", "mover"), ("A", "todos (4x)"), ("S", "auto/pausa"), ("V", "uno"), ("K", "terminar"), ("F", "filtro"), ("T", "vista"), ("G", "IA"), ("F2", "Key"), ("Esc", "menú")]
                 }
             }
-            Screen::History => vec![(nav, "registro"), (scroll, "detalle"), ("Esc", "menú")],
+            Screen::History => {
+                if app.undo_running {
+                    vec![("", "Revirtiendo última optimización... espera unos segundos")]
+                } else if app.undo_confirm {
+                    vec![("Enter/S", "SÍ, DESHACER"), ("Esc/N", "cancelar")]
+                } else if app.undo_snapshot.is_some() {
+                    vec![(nav, "registro"), ("Z", "deshacer último"), (scroll, "detalle"), ("Esc", "menú")]
+                } else {
+                    vec![(nav, "registro"), (scroll, "detalle"), ("Esc", "menú")]
+                }
+            }
             Screen::AiAssistant => {
                 if app.ai_editing_key {
                     vec![("Enter", "guardar"), ("Esc", "cancelar")]
@@ -276,6 +298,15 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
                     vec![("", "Reparando Windows... no apagues la PC")]
                 } else {
                     vec![(nav, "mover"), (space, "marcar"), ("Enter", "REPARAR"), ("Esc", "menú")]
+                }
+            }
+            Screen::OfficeProfile => {
+                if app.office_running {
+                    vec![("", "Clonando perfil de oficina... espera a que termine")]
+                } else if app.office_confirm_clone {
+                    vec![("Enter/S", "SÍ, CLONAR"), ("Esc/N", "cancelar")]
+                } else {
+                    vec![(nav, "elegir"), ("Enter", "ejecutar"), (scroll, "resumen"), ("Esc", "menú")]
                 }
             }
         };

@@ -9,19 +9,20 @@ use ratatui::widgets::{Block, Borders, List, ListItem, ListState};
 /// Top-level menu: choose between PC Optimization and Universal Printer Bridge.
 pub fn draw_main_menu(f: &mut Frame, area: Rect, app: &App) {
     let [left, right] = split_responsive(area, 48, 58);
-    let tight = left.height < 31;
+    let tight = left.height < 34;
 
     let menu_entries = [
-        ("1. Optimizar esta PC", "Acelera Windows y verifica estado real."),
+        ("1. Optimizar esta PC", "Acelera Windows, RAM/HDD y deshacer en 1 clic."),
         ("2. Apps de inicio", "Activa o desactiva programas al arrancar."),
         ("3. Auto Diag + Fallas", "CPU, RAM y errores recientes (48h)."),
         ("4. Salud de Discos (SMART)", "Temperatura, sectores dañados y espacio."),
         ("5. Explorador de Procesos (VT)", "Árbol de procesos, hashes y VirusTotal."),
         ("6. Conectar Impresora de Red", "0x0000011b, drivers universales y red."),
         ("7. Asistente IA (EMA)", "4 soluciones + 1 rebuscada (proxy auto)."),
-        ("8. Historial de cambios", "Ver qué se aplicó y resultados previos."),
+        ("8. Historial de cambios", "Ver qué se aplicó y deshacer última optimización."),
         ("9. Módulo CORPOSALUD", "Checklist y despliegue Zero-Touch."),
-        ("0. Reparación Rápida", "Spooler, Red/DNS, SFC y DISM en 1 clic."),
+        ("0. Reparación Rápida", "Spooler, Red/DNS, pendrives USB, SFC y DISM."),
+        ("C. Clonar Perfil de Oficina", "Guarda y clona proxy, red e impresoras."),
     ];
 
     let items: Vec<ListItem> = menu_entries
@@ -155,7 +156,7 @@ pub fn draw_main_menu(f: &mut Frame, area: Rect, app: &App) {
             lines.push(Line::raw("  + Despliegue Zero-Touch (D) y desinstalación completa (U) con progreso en vivo."));
             lines.push(Line::raw("  + Auto-configura NLS_LANG, OCI32, SMB 1.0 y analiza fallas con EMA IA."));
         }
-        _ => {
+        9 => {
             lines.push(Line::from(Span::styled(
                 "Reparación Rápida de Windows (1 clic)",
                 Style::default().fg(OK).bold(),
@@ -163,7 +164,18 @@ pub fn draw_main_menu(f: &mut Frame, area: Rect, app: &App) {
             lines.push(Line::raw(""));
             lines.push(Line::raw("  + Limpia trabajos trabados y reinicia la Cola de impresión."));
             lines.push(Line::raw("  + Restablece caché DNS, Winsock y pila TCP/IP."));
+            lines.push(Line::raw("  + Desinfecta pendrives USB (archivos ocultos y virus .lnk)."));
             lines.push(Line::raw("  + Ejecuta SFC /scannow y DISM RestoreHealth con progreso en vivo."));
+        }
+        _ => {
+            lines.push(Line::from(Span::styled(
+                "Clonar Perfil de Oficina (2 pasos)",
+                Style::default().fg(OK).bold(),
+            )));
+            lines.push(Line::raw(""));
+            lines.push(Line::raw("  + Guarda proxy, unidades de red e impresoras en el pendrive."));
+            lines.push(Line::raw("  + Aplica la misma configuración en una PC nueva o formateada."));
+            lines.push(Line::raw("  + Ahorra 30–40 min por migración sin configurar nada a mano."));
         }
     }
 
@@ -180,8 +192,23 @@ pub fn draw_main_menu(f: &mut Frame, area: Rect, app: &App) {
 
 /// Home screen: one decision only — which profile.
 pub fn draw_home(f: &mut Frame, area: Rect, app: &App) {
+    if app.undo_running {
+        let [top, tray] = Layout::vertical([Constraint::Min(6), Constraint::Length(10)]).areas(area);
+        let lines = vec![
+            Line::from(Span::styled(
+                "Revirtiendo última optimización de EMA...",
+                Style::default().fg(WARN).bold(),
+            )),
+            Line::raw(""),
+            Line::raw("Restaurando valores originales de registro, servicios y tareas."),
+        ];
+        render_scrollable_paragraph(f, top, "Deshacer cambios", lines, 0);
+        super::optimizer::draw_activity_tray(f, tray, &app.undo_log);
+        return;
+    }
+
     let [left, right] = split_responsive(area, 45, 45);
-    let tight = is_compact_height(left) || left.height < 12;
+    let tight = is_compact_height(left) || left.height < 15;
 
     let items: Vec<ListItem> = Profile::ALL
         .iter()
@@ -225,6 +252,34 @@ pub fn draw_home(f: &mut Frame, area: Rect, app: &App) {
 fn profile_preview_lines(app: &App) -> Vec<Line<'static>> {
     let profile = app.profile();
     let mut lines = Vec::new();
+
+    if app.undo_confirm {
+        if let Some(snap) = &app.undo_snapshot {
+            lines.push(Line::from(Span::styled(
+                "CONFIRMAR DESHACER OPTIMIZACIÓN",
+                Style::default().fg(WARN).bold(),
+            )));
+            lines.push(Line::raw(""));
+            lines.push(Line::raw(format!("Perfil a revertir: {}", snap.summary_line())));
+            lines.push(Line::raw(
+                "Se restaurarán los valores originales exactos en pocos segundos.",
+            ));
+            lines.push(Line::raw(""));
+            lines.push(Line::from(vec![
+                Span::styled(" Enter / S ", Style::default().fg(Color::Black).bg(WARN).bold()),
+                Span::raw(" Sí, revertir ahora   "),
+                Span::styled(" Esc / N ", Style::default().fg(Color::Black).bg(MUTED)),
+                Span::raw(" Cancelar"),
+            ]));
+            lines.push(Line::raw(""));
+        }
+    } else if let Some(snap) = &app.undo_snapshot {
+        lines.push(Line::from(vec![
+            Span::styled("[Z] Deshacer disponible: ", Style::default().fg(OK).bold()),
+            Span::styled(snap.summary_line(), Style::default().fg(MUTED)),
+        ]));
+        lines.push(Line::raw(""));
+    }
 
     if app.tweak_scan_loading {
         lines.push(Line::from(Span::styled(
