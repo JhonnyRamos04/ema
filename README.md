@@ -4,8 +4,6 @@ Herramienta portátil de un solo ejecutable en **Rust** para diagnosticar, optim
 
 ## Descarga directa (última versión)
 
-> Requiere sesión iniciada en GitHub con acceso a este repositorio privado.
-
 | Paquete | Contenido | Archivo | Descarga |
 | --- | --- | --- | --- |
 | **Paquete completo (Win 7 + 10 + 11 + CORPOSALUD)** | `ema-win10-11.exe`, `ema-win7.exe` y `corposalud_pkg/` | `ema-windows-bundle.zip` | [Descargar ema-windows-bundle.zip](https://github.com/JhonnyRamos04/ema/releases/latest/download/ema-windows-bundle.zip) |
@@ -69,3 +67,9 @@ cargo test
 ```
 
 Para opciones de distribución y ejecución remota (SMB, Releases, Cloudflare), ver [specs/remote_execution_options.md](specs/remote_execution_options.md).
+
+---
+
+## Licencia
+
+Distribuido bajo la licencia [MIT](LICENSE).

@@ -2,6 +2,7 @@
 name = "optimizer-tui"
 version = "0.1.0"
 edition = "2021"
+license = "MIT"
 description = "Lightweight Windows Universal TUI Optimizer & Diagnostic Tool (Win 7 / 10 / 11)"
 
 [dependencies]
